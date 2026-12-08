@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+_build/
+_build-*/
+_asan/
+*.o
+*.a
+compile_commands.json

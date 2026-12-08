@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[Desktop Entry]
+Type=Application
+Name=KPaint
+GenericName=Paint Program
+Comment=Draw and edit images, in the spirit of KolourPaint
+Exec=kpaint %U
+Icon=org.gmaleksand.kpaint
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;
+Keywords=draw;paint;bitmap;raster;
+MimeType=image/png;image/bmp;image/jpeg;image/tiff;image/x-icon;
+StartupNotify=true

@@ -1,0 +1,2336 @@
+/* kp-window.c - main window: header bar, tool/options bars, canvas, status bar.
+ *
+ * KolourPaint builds this in kpMainWindow with KActionCollection + XMLGUI; the
+ * GTK4 equivalent is GAction + widgets built here. UI is constructed in code
+ * for now; moving it to a .ui file is a mechanical M1 step.
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+#include "kp-window.h"
+#include "kp-canvas.h"
+#include "kp-document.h"
+#include "kp-tool.h"
+#include "kp-command.h"
+#include "kp-effects.h"
+#include <pango/pangocairo.h>
+
+#ifndef _
+#define _(s) (s)
+#endif
+#ifndef N_
+#define N_(s) (s)          /* mark for translation, translate at use */
+#endif
+
+/* New / Open / Close all stop at the unsaved-changes prompt; the operation
+ * that got stopped is remembered so choosing Save can resume it once the
+ * (asynchronous) save actually lands. */
+enum { PENDING_NONE, PENDING_NEW, PENDING_OPEN, PENDING_CLOSE };
+
+static void action_open(GSimpleAction *action, GVariant *param, gpointer user_data);
+static void apply_image_command(KpWindow *self, KpImage *next, const char *name);
+
+struct _KpWindow {
+  AdwApplicationWindow parent_instance;
+
+  KpDocument     *doc;
+  KpHistory      *history;
+  KpCanvas       *canvas;
+  GtkWidget      *scrolled;
+  AdwToastOverlay *toasts;
+
+  AdwWindowTitle *title;
+  GtkWidget      *undo_button;
+  GtkWidget      *redo_button;
+  GtkWidget      *zoom_label;
+  GtkWidget      *zoom_menu;
+  GtkWidget      *size_label;
+  GtkWidget      *cursor_label;
+  GtkWidget      *history_label;
+  GtkWidget      *primary_button;
+  GtkWidget      *secondary_button;
+  GtkColorDialog *color_dialog;   /* shared by both color buttons */
+  GHashTable     *tool_buttons;   /* id -> GtkToggleButton */
+  KpTool         *tool;
+  GCancellable   *cancellable;    /* cancels a clipboard read on teardown */
+  AdwDialog      *effects_dialog; /* the More Effects dialog, while it is open */
+  int             pending;        /* operation waiting on the unsaved-changes prompt */
+  KpRect          paste_rect;     /* the selection a paste created, if any */
+  gboolean        has_paste_rect;
+  AdwDialog      *confirm_dialog; /* the prompt, while it is up */
+  int             last_effect;    /* remembered choice, like kpSettings does */
+  GInputStream   *paste_stream;   /* the clipboard bytes, while they are decoded */
+
+  /* What this window last put on the clipboard. The X selection can be taken
+   * over by a clipboard manager the moment we copy, and GDK then drops our
+   * local content - a Ctrl+V straight after a Ctrl+C would find nothing. Keep
+   * our own copy so the paste still works. */
+  KpImage        *last_copy;
+
+  /* Text tool options (KolourPaint's text toolbar): only shown while the text
+   * tool is the active one. */
+  GtkWidget      *text_options;
+  GtkWidget      *font_family;
+  GtkWidget      *font_size;
+
+};
+
+struct _KpWindowClass {
+  AdwApplicationWindowClass parent_class;
+};
+
+static void kp_window_finalize(GObject *obj);
+
+G_DEFINE_TYPE(KpWindow, kp_window, ADW_TYPE_APPLICATION_WINDOW)
+
+static void
+kp_window_class_init(KpWindowClass *klass)
+{
+  GObjectClass *oc = G_OBJECT_CLASS(klass);
+  oc->finalize = kp_window_finalize;
+}
+
+static void
+kp_window_finalize(GObject *obj)
+{
+  KpWindow *self = KP_WINDOW(obj);
+
+  /* The canvas dies with the window, so by here nothing still points at the
+   * image or the history. Without this the undo snapshots - a full image copy
+   * per command - outlive the window: LeakSanitizer measured 9.6 MB of them in
+   * the test suite. */
+  g_clear_object(&self->cancellable);
+  g_clear_object(&self->paste_stream);
+  g_clear_object(&self->color_dialog);
+  if (self->last_copy)
+    kp_image_free(self->last_copy);
+
+  kp_document_free(self->doc);
+  self->doc = NULL;
+  kp_history_free(self->history);
+  self->history = NULL;
+  g_clear_pointer(&self->tool_buttons, g_hash_table_destroy);
+
+  G_OBJECT_CLASS(kp_window_parent_class)->finalize(obj);
+}
+
+/* ------------------------------------------------------------- helpers */
+
+static KpColor
+rgba_to_color(const GdkRGBA *rgba)
+{
+  return kp_color_new((guint8) (rgba->red * 255.0 + 0.5),
+                      (guint8) (rgba->green * 255.0 + 0.5),
+                      (guint8) (rgba->blue * 255.0 + 0.5),
+                      (guint8) (rgba->alpha * 255.0 + 0.5));
+}
+
+static GdkRGBA
+color_to_rgba(KpColor c)
+{
+  GdkRGBA rgba = { c.r / 255.0, c.g / 255.0, c.b / 255.0, c.a / 255.0 };
+  return rgba;
+}
+
+static void
+update_title(KpWindow *self)
+{
+  const char *name = kp_document_display_name(self->doc);
+  char *title = g_strdup_printf("%s%s", kp_document_is_modified(self->doc) ? "* " : "", name);
+
+  adw_window_title_set_title(self->title, title);
+  adw_window_title_set_subtitle(self->title, kp_document_path(self->doc) ? "" : _("Unsaved"));
+  gtk_window_set_title(GTK_WINDOW(self), title);
+  g_free(title);
+}
+
+/* KolourPaint's addNeedingContentCommand(): a floating selection is pixels
+ * held above the canvas and a text box is characters held above it, so anything
+ * that reads the image wholesale - undo, a crop, an effect, a save - has to put
+ * both back first. Text goes first: it is the topmost thing on the canvas. */
+static void
+settle(KpWindow *self, const char *name)
+{
+  kp_canvas_commit_text(self->canvas);
+  kp_canvas_merge_floating(self->canvas, name);
+}
+
+static void
+update_status(KpWindow *self)
+{
+  KpImage *img = kp_document_image(self->doc);
+
+  if (kp_canvas_has_selection(self->canvas)) {
+    KpRect sel = kp_canvas_get_selection(self->canvas);
+    char *size = g_strdup_printf("%d × %d, selection %d × %d",
+                                 kp_image_width(img), kp_image_height(img), sel.w, sel.h);
+    gtk_label_set_text(GTK_LABEL(self->size_label), size);
+    g_free(size);
+  } else {
+    char *size = g_strdup_printf("%d × %d", kp_image_width(img), kp_image_height(img));
+    gtk_label_set_text(GTK_LABEL(self->size_label), size);
+    g_free(size);
+  }
+
+  char *zoom = g_strdup_printf("%d%%", (int) lround(kp_canvas_get_zoom(self->canvas) * 100.0));
+  gtk_label_set_text(GTK_LABEL(self->zoom_label), zoom);
+  g_free(zoom);
+
+  /* KolourPaint's undo/redo buttons say what they will undo; a bare count is
+   * no use when the thing you want to undo is three steps back. */
+  const char *undo_name = kp_history_undo_name(self->history);
+  const char *redo_name = kp_history_redo_name(self->history);
+
+  char *hist = undo_name ? g_strdup_printf(_("Undo %s"), undo_name)
+                         : g_strdup(_("Nothing to undo"));
+  gtk_label_set_text(GTK_LABEL(self->history_label), hist);
+  g_free(hist);
+
+  char *tip = undo_name ? g_strdup_printf(_("Undo %s"), undo_name) : g_strdup(_("Undo"));
+  gtk_widget_set_tooltip_text(self->undo_button, tip);
+  g_free(tip);
+
+  tip = redo_name ? g_strdup_printf(_("Redo %s"), redo_name) : g_strdup(_("Redo"));
+  gtk_widget_set_tooltip_text(self->redo_button, tip);
+  g_free(tip);
+
+  gtk_widget_set_sensitive(self->undo_button, kp_history_can_undo(self->history));
+  gtk_widget_set_sensitive(self->redo_button, kp_history_can_redo(self->history));
+}
+
+static gboolean
+on_key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode,
+               GdkModifierType state, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) controller; (void) keycode; (void) state;
+
+  /* The text tool needs the characters, not just the keycode: gdk_keyval_to_
+   * unicode() gives them for anything printable (layout and shift applied).
+   * A real IM context would be needed for input methods - see
+   * kpToolText_InputMethodEvents.cpp - and that is the next step. */
+  char utf8[8] = { 0 };
+  guint ch = gdk_keyval_to_unicode(keyval);
+  if (ch)
+    g_unichar_to_utf8(ch, utf8);
+
+  return kp_canvas_key(self->canvas, keyval, utf8[0] ? utf8 : NULL);
+}
+
+/* Every push is an edit, and the title, the discard prompt and the save
+ * action all depend on the document knowing that it is dirty. */
+static void
+push_history(KpWindow *self, KpCommand *cmd)
+{
+  kp_history_push(self->history, cmd);
+  kp_document_set_modified(self->doc, TRUE);
+}
+
+static void
+on_canvas_modified(GtkWidget *widget, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) widget;
+  kp_document_set_modified(self->doc, TRUE);
+  update_title(self);
+  update_status(self);
+}
+
+static void
+on_cursor_moved(GtkWidget *widget, gint x, gint y, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) widget;
+  char *text = g_strdup_printf("%d, %d", x, y);
+  gtk_label_set_text(GTK_LABEL(self->cursor_label), text);
+  g_free(text);
+}
+
+static void
+set_document(KpWindow *self, KpDocument *doc)
+{
+  /* Only the in-flight clipboard stream belongs to the old document; the
+   * cancellable is per-window (New / Open used to destroy it, which left a
+   * later paste with no way to be cancelled when the window closed). */
+  g_clear_object(&self->paste_stream);
+
+  kp_document_free(self->doc);
+  self->doc = doc;
+  kp_history_clear(self->history);
+  kp_canvas_set_image(self->canvas, kp_document_image(doc));
+  update_title(self);
+  update_status(self);
+}
+
+/* ------------------------------------------------------------- actions */
+
+static void
+do_new(KpWindow *self)
+{
+  set_document(self, kp_document_new(800, 600));
+  kp_canvas_fit(self->canvas, gtk_widget_get_width(self->scrolled),
+                gtk_widget_get_height(self->scrolled));
+}
+
+static void
+continue_pending(KpWindow *self)
+{
+  int what = self->pending;
+  self->pending = PENDING_NONE;
+
+  switch (what) {
+    case PENDING_NEW:   do_new(self); break;
+    case PENDING_OPEN:  action_open(NULL, NULL, self); break;   /* forward declared */
+    case PENDING_CLOSE: gtk_window_destroy(GTK_WINDOW(self)); break;
+    default: break;
+  }
+}
+
+static void
+on_confirm_response(AdwAlertDialog *dialog, const char *response, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) dialog;
+
+  if (!g_strcmp0(response, "discard")) {
+    continue_pending(self);
+    return;
+  }
+
+  if (!g_strcmp0(response, "save")) {
+    GAction *save = g_action_map_lookup_action(G_ACTION_MAP(self), "save");
+    if (save)
+      g_action_activate(save, NULL);   /* save_finished picks up self->pending */
+    else
+      self->pending = PENDING_NONE;
+    return;
+  }
+
+  self->pending = PENDING_NONE;        /* Cancel, Escape, or the prompt dismissed */
+}
+
+static void
+confirm_closed(AdwDialog *dialog, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  if (self->confirm_dialog == dialog)
+    self->confirm_dialog = NULL;
+}
+
+/* KolourPaint never loses work silently; neither do we. */
+static void
+confirm_discard(KpWindow *self)
+{
+  AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(
+      NULL, _("Discard your changes?")));
+  adw_alert_dialog_set_body(dialog, _("Your work will be lost unless you save it."));
+
+  adw_alert_dialog_add_responses(dialog,
+                                 "cancel", _("Cancel"),
+                                 "discard", _("Discard"),
+                                 "save", _("Save…"), NULL);
+  adw_alert_dialog_set_default_response(dialog, "save");
+  adw_alert_dialog_set_close_response(dialog, "cancel");
+  adw_alert_dialog_set_response_appearance(dialog, "discard", ADW_RESPONSE_DESTRUCTIVE);
+
+  g_signal_connect(dialog, "response", G_CALLBACK(on_confirm_response), self);
+  g_signal_connect(dialog, "closed", G_CALLBACK(confirm_closed), self);
+
+  self->confirm_dialog = ADW_DIALOG(dialog);
+  adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(self));
+}
+
+static gboolean
+on_close_request(GtkWindow *window, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) window;
+
+  if (!kp_document_is_modified(self->doc))
+    return FALSE;                      /* nothing at stake, let it close */
+
+  self->pending = PENDING_CLOSE;
+  confirm_discard(self);
+  return TRUE;                         /* stopped; the prompt decides */
+}
+
+void
+kp_window_set_accels(GtkApplication *app)
+{
+  static const struct { const char *action; const char *accels[3]; } map[] = {
+    { "win.new",      { "<primary>n", NULL, NULL } },
+    { "win.open",     { "<primary>o", NULL, NULL } },
+    { "win.save",     { "<primary>s", NULL, NULL } },
+    { "win.save-as",  { "<primary><shift>s", NULL, NULL } },
+    { "win.undo",     { "<primary>z", NULL, NULL } },
+    { "win.redo",     { "<primary><shift>z", NULL, NULL } },
+    /* "Ctrl++" is Ctrl+= on the layouts that need no Shift for +, and the
+     * keyval is then "equal", not "plus": bind both or the shortcut is dead. */
+    { "win.zoom-in",    { "<primary>plus", "<primary>equal", NULL } },
+    { "win.zoom-out",   { "<primary>minus", "<primary>underscore", NULL } },
+    { "win.zoom-actual",{ "<primary>0", NULL, NULL } },
+    { "win.zoom-fit",   { "<primary><shift>f", NULL, NULL } },
+    { "win.select-all",       { "<primary>a", NULL, NULL } },
+    { "win.deselect",         { "<primary><shift>a", NULL, NULL } },
+    { "win.cut",              { "<primary>x", NULL, NULL } },
+    { "win.copy",             { "<primary>c", NULL, NULL } },
+    { "win.paste",            { "<primary>v", NULL, NULL } },
+    { "win.delete-selection", { "Delete", NULL, NULL } },
+    /* KolourPaint's bindings, kept where they do not collide with GTK's */
+    { "win.crop",             { "<primary>t", NULL, NULL } },
+    { "win.auto-crop",        { "<primary>u", NULL, NULL } },
+    { "win.resize",           { "<primary>e", NULL, NULL } },
+    { "win.flip::v",          { "<primary>f", NULL, NULL } },
+    { "win.rotate::90",       { "<primary><shift>Right", NULL, NULL } },
+    { "win.rotate::270",      { "<primary><shift>Left", NULL, NULL } },
+    { "win.invert",           { "<primary>i", NULL, NULL } },
+    { "win.clear",            { "<primary><shift>n", NULL, NULL } },
+    { "win.more-effects",     { "<primary>m", NULL, NULL } },
+    { NULL, { NULL, NULL, NULL } },
+  };
+
+  for (int i = 0; map[i].action; i++)
+    gtk_application_set_accels_for_action(app, map[i].action, map[i].accels);
+
+  /* Alt+letter tool selection, the equivalent of KolourPaint's palette keys */
+  for (const GList *l = kp_tools(); l; l = l->next) {
+    KpTool *t = l->data;
+    if (!t->shortcut)
+      continue;
+    char *action = g_strdup_printf("win.tool::%s", t->id);
+    char *accel = g_strdup_printf("<alt>%s", t->shortcut);
+    const char *accels[] = { accel, NULL };
+    gtk_application_set_accels_for_action(app, action, accels);
+    g_free(action);
+    g_free(accel);
+  }
+}
+
+static void
+action_new(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) action; (void) param;
+
+  if (kp_document_is_modified(self->doc)) {
+    self->pending = PENDING_NEW;
+    confirm_discard(self);
+    return;
+  }
+
+  do_new(self);
+}
+
+/* gdk-pixbuf decides what can be read and written, so the chooser offers one
+ * filter built from the installed pixbuf loaders plus the handful of formats
+ * people actually type, plus a way out. */
+static GListModel *
+make_file_filters(void)
+{
+  static const struct { const char *name; const char *suffixes[4]; } formats[] = {
+    { "PNG",           { "png", NULL, NULL } },
+    { "JPEG",          { "jpg", "jpeg", NULL } },
+    { "BMP",           { "bmp", NULL, NULL } },
+    { "TIFF",          { "tif", "tiff", NULL } },
+    { "Windows Icon",  { "ico", NULL, NULL } },
+  };
+
+  GListStore *store = g_list_store_new(GTK_TYPE_FILE_FILTER);
+
+  GtkFileFilter *images = gtk_file_filter_new();
+  gtk_file_filter_set_name(images, _("All Images"));
+  gtk_file_filter_add_pixbuf_formats(images);
+  g_list_store_append(store, images);
+  g_object_unref(images);
+
+  for (guint i = 0; i < G_N_ELEMENTS(formats); i++) {
+    GtkFileFilter *f = gtk_file_filter_new();
+    gtk_file_filter_set_name(f, _(formats[i].name));
+    for (int k = 0; formats[i].suffixes[k]; k++)
+      gtk_file_filter_add_suffix(f, formats[i].suffixes[k]);
+    g_list_store_append(store, f);
+    g_object_unref(f);
+  }
+
+  GtkFileFilter *all = gtk_file_filter_new();
+  gtk_file_filter_set_name(all, _("All Files"));
+  gtk_file_filter_add_pattern(all, "*");
+  g_list_store_append(store, all);
+  g_object_unref(all);
+
+  return G_LIST_MODEL(store);
+}
+
+static void
+open_finished(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  GtkFileDialog *dialog = GTK_FILE_DIALOG(source);
+
+  GError *error = NULL;
+  GFile *file = gtk_file_dialog_open_finish(dialog, result, &error);
+  if (!file) {
+    if (!g_error_matches(error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_DISMISSED)) {
+      char *toast = g_strdup_printf(_("Open failed: %s"), error->message);
+      adw_toast_overlay_add_toast(self->toasts, adw_toast_new(toast));
+    }
+    g_clear_error(&error);
+    return;
+  }
+
+  char *path = g_file_get_path(file);
+  g_object_unref(file);
+
+  GError *load_error = NULL;
+  KpDocument *doc = kp_document_load(path, &load_error);
+  if (!doc) {
+    char *toast = g_strdup_printf(_("Could not open %s: %s"), path,
+                                  load_error ? load_error->message : "");
+    adw_toast_overlay_add_toast(self->toasts, adw_toast_new(toast));
+    g_clear_error(&load_error);
+  } else {
+    set_document(self, doc);
+    kp_canvas_fit(self->canvas, gtk_widget_get_width(self->scrolled),
+                  gtk_widget_get_height(self->scrolled));
+  }
+  g_free(path);
+}
+
+static void
+action_open(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) action; (void) param;
+
+  if (kp_document_is_modified(self->doc) && self->pending != PENDING_OPEN) {
+    self->pending = PENDING_OPEN;
+    confirm_discard(self);
+    return;
+  }
+  self->pending = PENDING_NONE;
+
+  GtkFileDialog *dialog = gtk_file_dialog_new();
+  gtk_file_dialog_set_title(dialog, _("Open Image"));
+  gtk_file_dialog_set_modal(dialog, TRUE);
+  gtk_file_dialog_set_initial_folder(dialog, g_file_new_for_path(g_get_home_dir()));
+
+  GListModel *filters = make_file_filters();
+  gtk_file_dialog_set_filters(dialog, filters);
+  GtkFileFilter *first = GTK_FILE_FILTER(g_list_model_get_item(filters, 0));
+  gtk_file_dialog_set_default_filter(dialog, first);
+  g_object_unref(first);
+  g_object_unref(filters);
+
+  gtk_file_dialog_open(dialog, GTK_WINDOW(self), NULL, open_finished, self);
+  g_object_unref(dialog);
+}
+
+static void
+save_finished(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  GtkFileDialog *dialog = GTK_FILE_DIALOG(source);
+
+  GError *error = NULL;
+  GFile *file = gtk_file_dialog_save_finish(dialog, result, &error);
+  if (!file) {
+    self->pending = PENDING_NONE;      /* the operation that asked to save is off */
+    if (!g_error_matches(error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_DISMISSED)) {
+      char *toast = g_strdup_printf(_("Save failed: %s"), error->message);
+      adw_toast_overlay_add_toast(self->toasts, adw_toast_new(toast));
+    }
+    g_clear_error(&error);
+    return;
+  }
+
+  char *path = g_file_get_path(file);
+  g_object_unref(file);
+
+  settle(self, NULL);            /* the file gets what is on screen */
+
+  GError *save_error = NULL;
+  if (!kp_document_save(self->doc, path, &save_error)) {
+    char *toast = g_strdup_printf(_("Could not save %s: %s"), path,
+                                  save_error ? save_error->message : "");
+    adw_toast_overlay_add_toast(self->toasts, adw_toast_new(toast));
+    g_clear_error(&save_error);
+  } else {
+    char *toast = g_strdup_printf(_("Saved %s"), path);
+    adw_toast_overlay_add_toast(self->toasts, adw_toast_new(toast));
+    g_free(toast);
+  }
+  update_title(self);
+  g_free(path);
+
+  if (self->pending && !kp_document_is_modified(self->doc))
+    continue_pending(self);            /* may destroy the window: last thing we touch */
+}
+
+static void
+action_save_as(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) action; (void) param;
+
+  GtkFileDialog *dialog = gtk_file_dialog_new();
+  gtk_file_dialog_set_title(dialog, _("Save Image"));
+  gtk_file_dialog_set_modal(dialog, TRUE);
+  gtk_file_dialog_set_initial_folder(dialog, g_file_new_for_path(g_get_home_dir()));
+  gtk_file_dialog_set_initial_name(dialog, kp_document_path(self->doc) ?
+                                   kp_document_display_name(self->doc) : "untitled.png");
+
+  GListModel *filters = make_file_filters();
+  gtk_file_dialog_set_filters(dialog, filters);
+  GtkFileFilter *first = GTK_FILE_FILTER(g_list_model_get_item(filters, 0));
+  gtk_file_dialog_set_default_filter(dialog, first);
+  g_object_unref(first);
+  g_object_unref(filters);
+
+  gtk_file_dialog_save(dialog, GTK_WINDOW(self), NULL, save_finished, self);
+  g_object_unref(dialog);
+}
+
+static void
+action_save(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) action;
+  if (!kp_document_path(self->doc)) {
+    action_save_as(action, param, user_data);
+    return;
+  }
+
+  GError *error = NULL;
+  settle(self, NULL);            /* the file gets what is on screen */
+
+  if (!kp_document_save(self->doc, kp_document_path(self->doc), &error)) {
+    adw_toast_overlay_add_toast(self->toasts,
+                                adw_toast_new(g_strdup_printf(_("Could not save: %s"),
+                                                               error ? error->message : "")));
+    g_clear_error(&error);
+  } else {
+    adw_toast_overlay_add_toast(self->toasts, adw_toast_new(_("Saved")));
+  }
+  update_title(self);
+
+  if (self->pending && !kp_document_is_modified(self->doc))
+    continue_pending(self);            /* may destroy the window: last thing we touch */
+}
+
+/* Undo/redo. A whole-image command (crop, resize, rotate) swaps the KpImage*
+ * itself, so the document and the canvas have to be re-pointed at whatever the
+ * swap left in the slot - the history owns the other generation. */
+static void
+history_step(KpWindow *self, gboolean redo)
+{
+  /* A text box is characters, not pixels yet. The first undo lands it (and
+   * makes it undoable as "Add Text"), the next one takes it back - the same
+   * shape as the floating-selection case below, and the reason neither one is
+   * simply thrown away. */
+  if (kp_canvas_has_text(self->canvas)) {
+    kp_canvas_commit_text(self->canvas);
+    update_status(self);
+    update_title(self);
+    return;
+  }
+
+  /* A floating selection is pixels held above the canvas, with a hole where
+   * they came from. Undo does not throw them away: the first undo puts them
+   * down, the next one takes that back. Anything else either strands the
+   * pixels or silently eats a paste. */
+  if (kp_canvas_has_floating(self->canvas)) {
+    settle(self, NULL);
+    kp_canvas_set_selection(self->canvas, kp_rect_empty());
+    update_status(self);
+    update_title(self);
+    return;
+  }
+
+  KpImage *current = kp_document_image(self->doc);
+  gboolean ok = redo ? kp_history_redo(self->history, &current)
+                     : kp_history_undo(self->history, &current);
+  if (!ok)
+    return;
+
+  if (current != kp_document_image(self->doc)) {
+    kp_document_adopt_image(self->doc, current);
+    kp_canvas_set_image(self->canvas, current);   /* re-sizes the scroll area */
+  }
+
+  /* A paste selects its own rectangle. Once that paste has been undone - or
+   * is about to be redone - the rectangle frames nothing, and an outline over
+   * empty canvas reads as a mark the operation left behind. */
+  if (self->has_paste_rect && kp_canvas_has_selection(self->canvas) &&
+      kp_canvas_get_selection(self->canvas).x == self->paste_rect.x &&
+      kp_canvas_get_selection(self->canvas).y == self->paste_rect.y &&
+      kp_canvas_get_selection(self->canvas).w == self->paste_rect.w &&
+      kp_canvas_get_selection(self->canvas).h == self->paste_rect.h)
+    kp_canvas_set_selection(self->canvas, kp_rect_empty());
+  self->has_paste_rect = FALSE;
+
+  gtk_widget_queue_draw(GTK_WIDGET(self->canvas));
+  update_status(self);
+  update_title(self);
+}
+
+static void
+action_undo(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  (void) action; (void) param;
+  history_step(KP_WINDOW(user_data), FALSE);
+}
+
+static void
+action_redo(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  (void) action; (void) param;
+  history_step(KP_WINDOW(user_data), TRUE);
+}
+
+
+/* ------------------------------------------------------------ selection */
+
+static KpRect
+image_rect(KpWindow *self)
+{
+  KpImage *img = kp_document_image(self->doc);
+  return (KpRect){ 0, 0, kp_image_width(img), kp_image_height(img) };
+}
+
+static KpRect
+clipped_selection(KpWindow *self)
+{
+  return kp_rect_intersect(kp_canvas_get_selection(self->canvas), image_rect(self));
+}
+
+static void
+set_action_enabled(KpWindow *self, const char *name, gboolean enabled)
+{
+  GAction *a = g_action_map_lookup_action(G_ACTION_MAP(self), name);
+  if (G_IS_SIMPLE_ACTION(a))
+    g_simple_action_set_enabled(G_SIMPLE_ACTION(a), enabled);
+}
+
+static void
+on_selection_changed(KpCanvas *canvas, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  gboolean has = kp_canvas_has_selection(canvas);
+
+  /* KolourPaint greys these out rather than answering "nothing is selected". */
+  set_action_enabled(self, "deselect", has);
+  set_action_enabled(self, "copy", has);
+  set_action_enabled(self, "cut", has);
+  set_action_enabled(self, "delete-selection", has);
+  set_action_enabled(self, "crop", has);
+
+  update_status(self);
+}
+
+static void
+action_select_all(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) action; (void) param;
+  kp_canvas_set_selection(self->canvas, image_rect(self));
+}
+
+static void
+action_deselect(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) action; (void) param;
+  settle(self, NULL);              /* the pixels land where they are */
+  kp_canvas_set_selection(self->canvas, kp_rect_empty());
+}
+
+/* Fill the selection with transparency and record it as one undo step. */
+static void
+clear_selection(KpWindow *self, const char *name)
+{
+  /* Delete/Cut on a floating selection throws its pixels away - the hole they
+   * were lifted out of is already in the image. */
+  if (kp_canvas_has_floating(self->canvas)) {
+    kp_canvas_set_floating(self->canvas, NULL, NULL);
+    kp_document_set_modified(self->doc, TRUE);
+    update_status(self);
+    update_title(self);
+    return;
+  }
+
+  KpRect r = clipped_selection(self);
+  if (!kp_rect_valid(r))
+    return;
+
+  KpImage *img = kp_document_image(self->doc);
+  guint32 *before = kp_image_region_get(img, r);
+  kp_image_fill_rect(img, r, KP_COLOR_TRANSPARENT);
+  guint32 *after = kp_image_region_get(img, r);
+
+  push_history(self, kp_command_region_new(name, r, before, after));
+  g_free(before);
+  g_free(after);
+
+  gtk_widget_queue_draw(GTK_WIDGET(self->canvas));
+  update_status(self);
+  update_title(self);
+}
+
+static void
+action_delete_selection(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) action; (void) param;
+  clear_selection(self, _("Delete Selection"));
+}
+
+/* ------------------------------------------------------------- clipboard */
+
+static void
+action_copy(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) action; (void) param;
+
+  KpRect r = clipped_selection(self);
+  if (!kp_rect_valid(r))
+    return;
+
+  /* With a floating selection the image has a hole where the pixels are, so
+   * copy the pixels themselves rather than what is on the canvas. */
+  KpImage *src = kp_canvas_peek_floating(self->canvas);
+  GdkPixbuf *pb = src ? kp_document_pixbuf_from_region(src, (KpRect){ 0, 0, kp_image_width(src),
+                                                                      kp_image_height(src) })
+                      : kp_document_pixbuf_from_region(kp_document_image(self->doc), r);
+  if (!pb) {
+    adw_toast_overlay_add_toast(self->toasts, adw_toast_new(_("Nothing to copy")));
+    return;
+  }
+
+  /* PNG bytes, not a texture. With a texture, image/png is only answerable
+   * through the X11 selection, and reading our own clipboard back then races
+   * the target list: the paste silently does nothing ("No compatible transfer
+   * format found"). A provider that advertises image/png itself is served in
+   * process, and other applications still get PNG. */
+  GMemoryOutputStream *out = G_MEMORY_OUTPUT_STREAM(g_memory_output_stream_new_resizable());
+  GError *error = NULL;
+  /* the stream has to be closed before its buffer can be handed over */
+  if (!(gdk_pixbuf_save_to_stream(pb, G_OUTPUT_STREAM(out), "png", NULL, &error, NULL) &&
+        g_output_stream_close(G_OUTPUT_STREAM(out), NULL, &error))) {
+    char *msg = g_strdup_printf(_("Copy failed: %s"), error->message);
+    adw_toast_overlay_add_toast(self->toasts, adw_toast_new(msg));
+    g_free(msg);
+    g_clear_error(&error);
+    g_object_unref(G_OBJECT(out));
+    g_object_unref(pb);
+    return;
+  }
+
+  /* Remember what we copied, for the paste below should the selection be
+   * taken away from us in the meantime. */
+  if (self->last_copy)
+    kp_image_free(self->last_copy);
+  self->last_copy = kp_document_image_from_pixbuf(pb);
+
+  GBytes *png = g_memory_output_stream_steal_as_bytes(out);   /* the buffer moves into the bytes */
+  GdkContentProvider *content = gdk_content_provider_new_for_bytes("image/png", png);
+  gdk_clipboard_set_content(gtk_widget_get_clipboard(GTK_WIDGET(self->canvas)), content);
+  g_object_unref(content);
+  g_bytes_unref(png);
+  g_object_unref(G_OBJECT(out));
+
+  g_object_unref(pb);
+}
+
+/* Paste is a three-stage async chain, and the middle stage is the reason the
+ * app used to look "not responding" on Ctrl+V: gdk_pixbuf_new_from_stream()
+ * reads synchronously, but the clipboard stream is fed by the very main loop
+ * the callback runs in - so it blocked forever waiting for data that could only
+ * arrive on the blocked thread. The async loader is the fix.
+ *
+ * Each stage holds a reference to the window, since the clipboard can answer
+ * after the window is gone. */
+
+/* Where a paste lands: the top-left of the part of the canvas you are looking
+ * at, the way KolourPaint's calcUsefulPasteRect works, rather than always the
+ * corner of the image. */
+static KpPoint
+paste_origin(KpWindow *self, int w, int h)
+{
+  double zoom = kp_canvas_get_zoom(self->canvas);
+  if (zoom <= 0.0)
+    zoom = 1.0;
+
+  GtkAdjustment *ha = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(self->scrolled));
+  GtkAdjustment *va = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(self->scrolled));
+
+  int x = ha ? (int) lround(gtk_adjustment_get_value(ha) / zoom) : 0;
+  int y = va ? (int) lround(gtk_adjustment_get_value(va) / zoom) : 0;
+
+  return (KpPoint){ CLAMP(x, 0, MAX(0, kp_document_width(self->doc) - w)),
+                    CLAMP(y, 0, MAX(0, kp_document_height(self->doc) - h)) };
+}
+
+static void
+paste_image(KpWindow *self, KpImage *clip)
+{
+  int cw = kp_image_width(clip), ch = kp_image_height(clip);
+
+  /* A clipboard image bigger than the canvas used to be cut off at the edge.
+   * KolourPaint grows the canvas instead - "no annoying dialog necessary" -
+   * as its own undoable step, so undo takes the canvas back first. */
+  if (cw > kp_document_width(self->doc) || ch > kp_document_height(self->doc)) {
+    apply_image_command(self,
+                        kp_image_extended(kp_document_image(self->doc),
+                                          MAX(cw, kp_document_width(self->doc)),
+                                          MAX(ch, kp_document_height(self->doc))),
+                        _("Resize Image"));
+  }
+
+  KpPoint at = paste_origin(self, cw, ch);
+  KpRect sel = { at.x, at.y, cw, ch };
+
+  /* KolourPaint's paste does not write into the image at all: the clipboard
+   * becomes a floating selection sitting above the canvas. That is what lets
+   * you drag a paste around without rubbing a hole in whatever it passes over,
+   * and it lands (as one undoable step) when you deselect, crop, save or run an
+   * effect over it. */
+  kp_canvas_set_selection(self->canvas, sel);
+  kp_canvas_set_floating(self->canvas, clip, _("Paste"));   /* canvas owns it now */
+  self->paste_rect = sel;
+  self->has_paste_rect = TRUE;
+  kp_document_set_modified(self->doc, TRUE);
+
+  /* An outline you cannot drag is decoration. The paste is moved with the
+   * select tool, so switch to it and let the palette light up to match. */
+  GAction *tool = g_action_map_lookup_action(G_ACTION_MAP(self), "tool");
+  if (tool && self->tool != kp_tool_find("select"))
+    g_action_activate(tool, g_variant_new_string("select"));
+
+  gtk_widget_queue_draw(GTK_WIDGET(self->canvas));
+  update_status(self);
+  update_title(self);
+}
+
+/* A read in flight holds a reference to the window, so finalize would never run
+ * to cancel it: cancel on destroy instead, which is also when the paste stops
+ * making any sense. */
+static void
+on_window_destroy(GtkWidget *widget, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) widget;
+
+  /* The preview writes straight into the document, so a dialog left open over a
+   * dying window would restore pixels into an image that is about to be freed. */
+  if (self->effects_dialog) {
+    adw_dialog_close(self->effects_dialog);
+    self->effects_dialog = NULL;
+  }
+
+  if (self->cancellable)
+    g_cancellable_cancel(self->cancellable);
+}
+
+static void
+clipboard_pixbuf_ready(GObject *source, GAsyncResult *res, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  GError *error = NULL;
+  (void) source;
+
+  GdkPixbuf *pb = gdk_pixbuf_new_from_stream_finish(res, &error);
+  g_clear_object(&self->paste_stream);       /* the stream from stage one */
+
+  KpImage *clip = pb ? kp_document_image_from_pixbuf(pb) : NULL;
+  g_clear_object(&pb);
+
+  if (!clip) {
+    if (self->last_copy) {
+      paste_image(self, kp_image_copy(self->last_copy));
+      g_clear_error(&error);
+      g_object_unref(self);
+      return;
+    }
+    adw_toast_overlay_add_toast(self->toasts,
+                                adw_toast_new(_("The clipboard does not hold an image")));
+    g_clear_error(&error);
+    g_object_unref(self);
+    return;
+  }
+
+  paste_image(self, clip);
+  g_clear_error(&error);
+  g_object_unref(self);
+}
+
+static void
+clipboard_stream_ready(GObject *source, GAsyncResult *res, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  GError *error = NULL;
+
+  const char *mime_type = NULL;              /* owned by the result */
+  GInputStream *stream = gdk_clipboard_read_finish(GDK_CLIPBOARD(source), res, &mime_type, &error);
+  if (!stream) {
+    /* Nothing came back. If we copied something in this window, use it: the
+     * selection may have been taken over by a clipboard manager (which often
+     * keeps text but drops images), and a paste that silently does nothing is
+     * worse than one that repeats what the user just copied. */
+    if (self->last_copy) {
+      paste_image(self, kp_image_copy(self->last_copy));
+      g_clear_error(&error);
+      g_object_unref(self);
+      return;
+    }
+    if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND)) {
+      char *msg = g_strdup_printf(_("Paste failed: %s"), error->message);
+      adw_toast_overlay_add_toast(self->toasts, adw_toast_new(msg));
+      g_free(msg);
+    }
+    g_clear_error(&error);
+    g_object_unref(self);
+    return;
+  }
+
+  self->paste_stream = stream;               /* held until the decode finishes */
+  gdk_pixbuf_new_from_stream_async(stream, self->cancellable, clipboard_pixbuf_ready, self);
+}
+
+static void
+action_paste(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) action; (void) param;
+
+  static const char *png_types[] = { "image/png", NULL };
+
+  GdkClipboard *clipboard = gtk_widget_get_clipboard(GTK_WIDGET(self->canvas));
+  g_object_ref(self);
+  gdk_clipboard_read_async(clipboard, png_types, G_PRIORITY_DEFAULT,
+                           self->cancellable, clipboard_stream_ready, self);
+}
+
+static void
+action_cut(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) param;
+  action_copy(action, param, self);
+  clear_selection(self, _("Cut"));
+}
+
+/* --------------------------------------------------------- image actions */
+
+/* Crop, resize and rotate change the canvas size, so they swap the whole image
+ * and the history keeps the displaced generation (kp_command_image_new). */
+static void
+apply_image_command(KpWindow *self, KpImage *next, const char *name)
+{
+  if (!next)
+    return;
+
+  /* Crop, resize, rotate and flip work on the whole image, so the floating
+   * pixels have to be part of it first. */
+  settle(self, NULL);
+
+  push_history(self, kp_command_image_new(name, kp_document_image(self->doc)));
+  kp_document_adopt_image(self->doc, next);
+  kp_canvas_set_image(self->canvas, next);
+
+  /* the old selection no longer lines up with the new canvas */
+  kp_canvas_set_selection(self->canvas, kp_rect_empty());
+
+  update_status(self);
+  update_title(self);
+}
+
+static void
+action_crop(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) action; (void) param;
+
+  KpRect r = clipped_selection(self);
+  if (!kp_rect_valid(r))
+    return;
+
+  apply_image_command(self, kp_image_extract(kp_document_image(self->doc), r),
+                      _("Crop To Selection"));
+}
+
+static void
+action_flip(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) action;
+
+  gboolean horizontal = g_strcmp0(g_variant_get_string(param, NULL), "v") != 0;
+  KpImage *img = kp_document_image(self->doc);
+
+  KpImage *before = kp_image_copy(img);   /* the history keeps the old orientation */
+  kp_image_flip(img, horizontal);
+  push_history(self,
+                  kp_command_image_new(horizontal ? _("Flip Horizontally") : _("Flip Vertically"),
+                                       before));
+
+  gtk_widget_queue_draw(GTK_WIDGET(self->canvas));
+  update_status(self);
+  update_title(self);
+}
+
+static void
+action_rotate(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) action;
+
+  int degrees = (int) g_variant_get_int32(param);
+  const char *name = degrees == 180 ? _("Rotate 180°")
+                   : degrees == 270 ? _("Rotate 270°")
+                                    : _("Rotate 90°");
+
+  apply_image_command(self, kp_image_rotated(kp_document_image(self->doc), degrees), name);
+}
+
+static void
+resize_apply(GtkButton *button, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+
+  GtkWidget *width  = GTK_WIDGET(g_object_get_data(G_OBJECT(button), "kp-width"));
+  GtkWidget *height = GTK_WIDGET(g_object_get_data(G_OBJECT(button), "kp-height"));
+
+  GtkWidget *dialog = gtk_widget_get_ancestor(GTK_WIDGET(button), ADW_TYPE_DIALOG);
+  if (dialog)
+    adw_dialog_close(ADW_DIALOG(dialog));
+
+  int w = (int) gtk_spin_button_get_value(GTK_SPIN_BUTTON(width));
+  int h = (int) gtk_spin_button_get_value(GTK_SPIN_BUTTON(height));
+
+  KpImage *img = kp_document_image(self->doc);
+  if (w == kp_image_width(img) && h == kp_image_height(img))
+    return;
+
+  /* Nearest-neighbour, like KolourPaint's scale: an editor wants hard edges
+   * back, not a blur. */
+  apply_image_command(self, kp_image_scaled(img, w, h, FALSE), _("Resize Image"));
+}
+
+static void
+action_resize(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) action; (void) param;
+
+  AdwDialog *dialog = adw_dialog_new();
+  adw_dialog_set_title(dialog, _("Resize Image"));
+
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+  gtk_widget_set_margin_start(box, 18);
+  gtk_widget_set_margin_end(box, 18);
+  gtk_widget_set_margin_top(box, 18);
+  gtk_widget_set_margin_bottom(box, 18);
+
+  KpImage *img = kp_document_image(self->doc);
+
+  GtkWidget *width = gtk_spin_button_new_with_range(1, 8192, 1);
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(width), kp_image_width(img));
+  GtkWidget *height = gtk_spin_button_new_with_range(1, 8192, 1);
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(height), kp_image_height(img));
+
+  GtkWidget *w_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_box_append(GTK_BOX(w_row), gtk_label_new(_("Width")));
+  gtk_box_append(GTK_BOX(w_row), width);
+
+  GtkWidget *h_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_box_append(GTK_BOX(h_row), gtk_label_new(_("Height")));
+  gtk_box_append(GTK_BOX(h_row), height);
+
+  GtkWidget *apply = gtk_button_new_with_label(_("Resize"));
+  gtk_widget_add_css_class(apply, "suggested-action");
+  gtk_widget_set_halign(apply, GTK_ALIGN_END);
+
+  /* the handler runs while the dialog is still alive, so its widgets are safe
+   * to reach through the button */
+  g_object_set_data(G_OBJECT(apply), "kp-width", width);
+  g_object_set_data(G_OBJECT(apply), "kp-height", height);
+  g_signal_connect(apply, "clicked", G_CALLBACK(resize_apply), self);
+
+  gtk_box_append(GTK_BOX(box), w_row);
+  gtk_box_append(GTK_BOX(box), h_row);
+  gtk_box_append(GTK_BOX(box), apply);
+  adw_dialog_set_child(dialog, box);
+
+  adw_dialog_present(dialog, GTK_WIDGET(self));
+}
+
+/* ------------------------------------------------------------------ effects
+ *
+ * KolourPaint's Colors/Image menu acts on the selection when there is one and
+ * on the whole image when there is not, and each entry is one undo step. Same
+ * rule here: the effect runs over a rectangle and the rectangle's pixels go
+ * into a region command. */
+
+typedef void (*KpEffectFn) (KpImage *, KpRect);
+
+static void
+apply_effect(KpWindow *self, const char *name, KpEffectFn fn)
+{
+  settle(self, NULL);
+
+  KpRect r = kp_canvas_has_selection(self->canvas) ? clipped_selection(self)
+                                                   : image_rect(self);
+  if (!kp_rect_valid(r))
+    return;
+
+  KpImage *img = kp_document_image(self->doc);
+
+  guint32 *before = kp_image_region_get(img, r);
+  fn(img, r);
+  guint32 *after = kp_image_region_get(img, r);
+
+  push_history(self, kp_command_region_new(name, r, before, after));
+  g_free(before);
+  g_free(after);
+
+  gtk_widget_queue_draw(GTK_WIDGET(self->canvas));
+  update_status(self);
+  update_title(self);
+}
+
+static void fx_invert(KpImage *i, KpRect r)      { kp_effect_invert(i, r); }
+static void fx_grayscale(KpImage *i, KpRect r)   { kp_effect_grayscale(i, r); }
+static void fx_black_white(KpImage *i, KpRect r) { kp_effect_black_white(i, r); }
+static void fx_blur(KpImage *i, KpRect r)        { kp_effect_blur(i, r, 3); }
+
+static void
+action_invert(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  (void) action; (void) param;
+  apply_effect(KP_WINDOW(user_data), _("Invert Colors"), fx_invert);
+}
+
+static void
+action_grayscale(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  (void) action; (void) param;
+  apply_effect(KP_WINDOW(user_data), _("Reduce To Grayscale"), fx_grayscale);
+}
+
+static void
+action_black_white(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  (void) action; (void) param;
+  apply_effect(KP_WINDOW(user_data), _("Convert To Black And White"), fx_black_white);
+}
+
+/* KolourPaint's "Blur" is literally a confidentiality blur - the menu item
+ * says "Make Confidential". */
+static void
+action_blur(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  (void) action; (void) param;
+  apply_effect(KP_WINDOW(user_data), _("Blur"), fx_blur);
+}
+
+/* Clear paints the background colour, not transparency: in KolourPaint the
+ * background is the second palette colour and a cleared canvas is still a
+ * canvas. */
+static void
+action_clear(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) action; (void) param;
+
+  KpRect r = kp_canvas_has_selection(self->canvas) ? clipped_selection(self)
+                                                   : image_rect(self);
+  if (!kp_rect_valid(r))
+    return;
+
+  KpImage *img = kp_document_image(self->doc);
+  KpColor bg = kp_canvas_get_context(self->canvas)->secondary;
+
+  guint32 *before = kp_image_region_get(img, r);
+  kp_image_fill_rect(img, r, bg);
+  guint32 *after = kp_image_region_get(img, r);
+
+  push_history(self, kp_command_region_new(_("Clear"), r, before, after));
+  g_free(before);
+  g_free(after);
+
+  gtk_widget_queue_draw(GTK_WIDGET(self->canvas));
+  update_status(self);
+  update_title(self);
+}
+
+static void
+action_auto_crop(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) action; (void) param;
+
+  KpImage *img = kp_document_image(self->doc);
+  KpColor bg = kp_canvas_get_context(self->canvas)->secondary;
+
+  KpRect r = kp_image_autocrop_rect(img, bg);
+  if (!kp_rect_valid(r))
+    return;
+  if (r.x == 0 && r.y == 0 && r.w == kp_image_width(img) && r.h == kp_image_height(img))
+    return;                       /* nothing to do, and nothing to undo */
+
+  apply_image_command(self, kp_image_extract(img, r), _("Auto Crop"));
+}
+
+/* ------------------------------------------------- the More Effects dialog
+ *
+ * One dialog for the effects that need parameters, previewing straight onto
+ * the canvas the way kpEffectsDialog does: the pixels are restored and the
+ * effect re-applied on every slider move, and only an Apply turns it into a
+ * command. */
+
+typedef struct {
+  KpWindow      *win;
+  KpRect         rect;
+  guint32       *before;          /* what the canvas looked like on open */
+  gboolean       applied;
+  gboolean       closed;          /* no previews after the dialog went away */
+  GtkWidget     *dropdown;
+  GtkWidget     *stack;
+  GtkAdjustment *flatten;
+  GtkAdjustment *soften;
+  GtkAdjustment *hue, *sat, *val;
+} EffectUi;
+
+static const char *const kEffectNames[] = {
+  "Balance", "Emboss", "Flatten", "Histogram Equalizer",
+  "Hue, Saturation, Value", "Invert", "Soften & Sharpen",
+};
+
+static GtkWidget *
+scale_row(const char *label, double min, double max, double value, GtkAdjustment **out)
+{
+  GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+  GtkWidget *name = gtk_label_new(label);
+  gtk_widget_set_halign(name, GTK_ALIGN_START);
+  gtk_widget_set_hexpand(name, TRUE);
+
+  GtkWidget *scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, min, max, 1);
+  gtk_range_set_value(GTK_RANGE(scale), value);
+  gtk_widget_set_hexpand(scale, TRUE);
+  gtk_scale_set_draw_value(GTK_SCALE(scale), TRUE);
+
+  if (out)
+    *out = gtk_range_get_adjustment(GTK_RANGE(scale));
+
+  gtk_box_append(GTK_BOX(row), name);
+  gtk_box_append(GTK_BOX(row), scale);
+  return row;
+}
+
+static void
+effects_preview(EffectUi *ui)
+{
+  /* Tearing the dialog down resets its adjustments, which fires value-changed
+   * one last time; a preview after the close would repaint over the restore. */
+  if (ui->closed || !ui->before)
+    return;
+
+  KpImage *img = kp_document_image(ui->win->doc);
+
+  /* always start from the untouched pixels, never from last frame's result */
+  kp_image_region_put(img, ui->rect, ui->before);
+
+  switch ((int) gtk_drop_down_get_selected(GTK_DROP_DOWN(ui->dropdown))) {
+    case 0: kp_effect_balance(img, ui->rect); break;
+    case 1: kp_effect_emboss(img, ui->rect); break;
+    case 2: kp_effect_flatten(img, ui->rect, (int) gtk_adjustment_get_value(ui->flatten)); break;
+    case 3: kp_effect_tone_enhance(img, ui->rect); break;
+    case 4: kp_effect_hsv(img, ui->rect,
+                          (int) gtk_adjustment_get_value(ui->hue),
+                          (int) gtk_adjustment_get_value(ui->sat),
+                          (int) gtk_adjustment_get_value(ui->val)); break;
+    case 5: kp_effect_invert(img, ui->rect); break;
+    case 6: {
+      int amount = (int) gtk_adjustment_get_value(ui->soften);
+      if (amount < 0)
+        kp_effect_blur(img, ui->rect, MAX(1, -amount / 25));
+      else if (amount > 0)
+        kp_effect_sharpen(img, ui->rect, amount);
+      break;
+    }
+  }
+
+  gtk_widget_queue_draw(GTK_WIDGET(ui->win->canvas));
+}
+
+static void
+effects_value_changed(GtkAdjustment *adj, gpointer user_data)
+{
+  (void) adj;
+  effects_preview((EffectUi *) user_data);
+}
+
+static void
+effects_choice_changed(GObject *obj, GParamSpec *pspec, gpointer user_data)
+{
+  EffectUi *ui = user_data;
+  (void) obj; (void) pspec;
+
+  static const char *const pages[] = { "none", "none", "flatten", "none", "hsv", "none", "soften" };
+  gtk_stack_set_visible_child_name(GTK_STACK(ui->stack),
+                                   pages[gtk_drop_down_get_selected(GTK_DROP_DOWN(ui->dropdown))]);
+  effects_preview(ui);
+}
+
+static void
+effects_apply(GtkButton *button, gpointer user_data)
+{
+  EffectUi *ui = user_data;
+  (void) button;
+
+  KpImage *img = kp_document_image(ui->win->doc);
+  guint32 *after = kp_image_region_get(img, ui->rect);
+
+  int which = (int) gtk_drop_down_get_selected(GTK_DROP_DOWN(ui->dropdown));
+  ui->win->last_effect = which;
+
+  push_history(ui->win,
+                  kp_command_region_new(_(kEffectNames[which]), ui->rect, ui->before, after));
+  g_free(after);
+
+  ui->applied = TRUE;
+  g_clear_pointer(&ui->before, g_free);
+
+  update_status(ui->win);
+  update_title(ui->win);
+
+  GtkWidget *dialog = gtk_widget_get_ancestor(GTK_WIDGET(button), ADW_TYPE_DIALOG);
+  if (dialog)
+    adw_dialog_close(ADW_DIALOG(dialog));
+}
+
+static void
+effects_closed(AdwDialog *dialog, gpointer user_data)
+{
+  EffectUi *ui = user_data;
+
+  ui->closed = TRUE;
+
+  if (ui->win->effects_dialog == dialog)
+    ui->win->effects_dialog = NULL;
+
+  if (ui->applied)
+    return;
+
+  /* Cancel, Escape, or the window closing: the canvas goes back to how it was */
+  kp_image_region_put(kp_document_image(ui->win->doc), ui->rect, ui->before);
+  gtk_widget_queue_draw(GTK_WIDGET(ui->win->canvas));
+}
+
+static void
+effect_ui_free(gpointer data)
+{
+  EffectUi *ui = data;
+  g_clear_pointer(&ui->before, g_free);
+  g_free(ui);
+}
+
+static void
+action_more_effects(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) action; (void) param;
+
+  KpRect r = kp_canvas_has_selection(self->canvas) ? clipped_selection(self)
+                                                   : image_rect(self);
+  if (!kp_rect_valid(r))
+    return;
+
+  EffectUi *ui = g_new0(EffectUi, 1);
+  ui->win = self;
+  ui->rect = r;
+  ui->before = kp_image_region_get(kp_document_image(self->doc), r);
+
+  AdwDialog *dialog = adw_dialog_new();
+  adw_dialog_set_title(dialog, kp_canvas_has_selection(self->canvas)
+                                 ? _("More Image Effects (Selection)")
+                                 : _("More Image Effects"));
+  adw_dialog_set_content_width(dialog, 460);
+
+  GtkWidget *view = adw_toolbar_view_new();
+
+  GtkWidget *header = adw_header_bar_new();
+  GtkWidget *cancel = gtk_button_new_with_label(_("Cancel"));
+  g_signal_connect_swapped(cancel, "clicked", G_CALLBACK(adw_dialog_close), dialog);
+  adw_header_bar_pack_start(ADW_HEADER_BAR(header), cancel);
+
+  GtkWidget *apply = gtk_button_new_with_label(_("Apply"));
+  gtk_widget_add_css_class(apply, "suggested-action");
+  g_signal_connect(apply, "clicked", G_CALLBACK(effects_apply), ui);
+  adw_header_bar_pack_end(ADW_HEADER_BAR(header), apply);
+  adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(view), header);
+
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+  gtk_widget_set_margin_start(box, 18);
+  gtk_widget_set_margin_end(box, 18);
+  gtk_widget_set_margin_top(box, 18);
+  gtk_widget_set_margin_bottom(box, 18);
+
+  GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+  gtk_box_append(GTK_BOX(row), gtk_label_new(_("Effect")));
+
+  const char *strings[] = { N_("Balance"), N_("Emboss"), N_("Flatten"),
+                            N_("Histogram Equalizer"), N_("Hue, Saturation, Value"),
+                            N_("Invert"), N_("Soften & Sharpen"), NULL };
+  ui->dropdown = gtk_drop_down_new_from_strings(strings);
+  gtk_drop_down_set_selected(GTK_DROP_DOWN(ui->dropdown), self->last_effect);
+  gtk_widget_set_hexpand(ui->dropdown, TRUE);
+  gtk_box_append(GTK_BOX(row), ui->dropdown);
+  gtk_box_append(GTK_BOX(box), row);
+
+  ui->stack = gtk_stack_new();
+
+  GtkWidget *none = gtk_label_new(_("This effect has no settings."));
+  gtk_widget_set_margin_top(none, 6);
+  gtk_stack_add_named(GTK_STACK(ui->stack), none, "none");
+
+  ui->flatten = NULL;
+  GtkWidget *flatten_row = scale_row(_("Levels"), 2, 256, 8, &ui->flatten);
+  gtk_stack_add_named(GTK_STACK(ui->stack), flatten_row, "flatten");
+
+  GtkWidget *hsv = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+  gtk_box_append(GTK_BOX(hsv), scale_row(_("Hue"), -180, 180, 0, &ui->hue));
+  gtk_box_append(GTK_BOX(hsv), scale_row(_("Saturation"), -100, 100, 0, &ui->sat));
+  gtk_box_append(GTK_BOX(hsv), scale_row(_("Value"), -100, 100, 0, &ui->val));
+  gtk_stack_add_named(GTK_STACK(ui->stack), hsv, "hsv");
+
+  GtkWidget *soften_row = scale_row(_("Soften (-) / Sharpen (+)"), -100, 100, 0, &ui->soften);
+  gtk_stack_add_named(GTK_STACK(ui->stack), soften_row, "soften");
+
+  gtk_box_append(GTK_BOX(box), ui->stack);
+  adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(view), box);
+  adw_dialog_set_child(dialog, view);
+
+  g_object_set_data_full(G_OBJECT(dialog), "kp-effect-ui", ui, effect_ui_free);
+  g_signal_connect(dialog, "closed", G_CALLBACK(effects_closed), ui);
+  g_signal_connect(ui->dropdown, "notify::selected", G_CALLBACK(effects_choice_changed), ui);
+
+  GtkAdjustment *adjs[] = { ui->flatten, ui->soften, ui->hue, ui->sat, ui->val };
+  for (guint i = 0; i < G_N_ELEMENTS(adjs); i++)
+    g_signal_connect(adjs[i], "value-changed", G_CALLBACK(effects_value_changed), ui);
+
+  self->effects_dialog = dialog;
+  effects_choice_changed(G_OBJECT(ui->dropdown), NULL, ui);
+
+  adw_dialog_present(dialog, GTK_WIDGET(self));
+}
+
+static void
+action_zoom(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) param;
+  const char *name = g_action_get_name(G_ACTION(action));
+
+  if (g_strcmp0(name, "zoom-in") == 0)
+    kp_canvas_zoom_step(self->canvas, +1);
+  else if (g_strcmp0(name, "zoom-out") == 0)
+    kp_canvas_zoom_step(self->canvas, -1);
+  else if (g_strcmp0(name, "zoom-actual") == 0)
+    kp_canvas_set_zoom_percent(self->canvas, 100);
+  else {
+    kp_canvas_fit(self->canvas, gtk_widget_get_width(self->scrolled),
+                  gtk_widget_get_height(self->scrolled));
+
+    /* A fit shows the whole image; whatever was scrolled off before should be
+     * back in view. */
+    gtk_adjustment_set_value(gtk_scrolled_window_get_hadjustment(
+                               GTK_SCROLLED_WINDOW(self->scrolled)), 0);
+    gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(
+                               GTK_SCROLLED_WINDOW(self->scrolled)), 0);
+  }
+
+  update_status(self);
+}
+
+/* A level picked from the zoom menu. */
+static void
+action_zoom_to(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) action;
+
+  kp_canvas_set_zoom_percent(self->canvas, (int) g_variant_get_int64(param));
+  update_status(self);
+}
+
+/* KolourPaint's Zoom menu: the ladder, plus the two fits. */
+static GMenuModel *
+zoom_menu_model(void)
+{
+  GMenu *menu = g_menu_new();
+
+  int n = 0;
+  const int *ladder = kp_canvas_zoom_ladder(&n);
+  for (int i = 0; i < n && ladder[i] <= 1600; i++) {
+    char *label = g_strdup_printf("%d%%", ladder[i]);
+    GMenuItem *item = g_menu_item_new(label, "win.zoom-to");
+    g_menu_item_set_action_and_target_value(item, "win.zoom-to",
+                                            g_variant_new_int64(ladder[i]));
+    g_menu_append_item(menu, item);
+    g_object_unref(item);
+    g_free(label);
+  }
+
+  GMenu *fits = g_menu_new();
+  g_menu_append(fits, _("Actual Size"), "win.zoom-actual");
+  g_menu_append(fits, _("Fit to Window"), "win.zoom-fit");
+  g_menu_freeze(fits);
+  g_menu_append_section(menu, NULL, G_MENU_MODEL(fits));
+  g_object_unref(fits);
+
+  g_menu_freeze(menu);
+  return G_MENU_MODEL(menu);
+}
+
+/* ------------------------------------------------------------- options */
+
+/* GtkSpinButton is not a GtkRange in GTK4 (it was in GTK3): asking for
+ * gtk_range_get_value() here trips GTK_IS_RANGE and hands back 0, which then
+ * clamps to a 1px brush. */
+static void
+on_brush_width_changed(GtkSpinButton *spin, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  kp_canvas_get_context(self->canvas)->brush_width =
+      MAX(1, (int) gtk_spin_button_get_value(spin));
+}
+
+static void
+on_similarity_changed(GtkRange *range, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  kp_canvas_get_context(self->canvas)->similarity = (int) gtk_range_get_value(range);
+}
+
+static void
+on_fill_toggled(GtkCheckButton *check, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  kp_canvas_get_context(self->canvas)->fill_shapes = gtk_check_button_get_active(check);
+}
+
+/* Pango's family list with the generic families first - a dropdown that starts
+ * with "Cantarell" hides the three names that actually mean something to a
+ * paint program. Built once; the dropdown copies the strings. */
+static const char *const *
+font_families(void)
+{
+  static char **families;
+  if (families)
+    return (const char *const *) families;
+
+  GPtrArray *out = g_ptr_array_new();
+  const char *generics[] = { "Sans", "Serif", "Monospace" };
+  for (guint g = 0; g < G_N_ELEMENTS(generics); g++)
+    g_ptr_array_add(out, g_strdup(generics[g]));
+
+  PangoFontMap *map = pango_cairo_font_map_get_default();
+  PangoFontFamily **list = NULL;
+  int n = 0;
+  pango_font_map_list_families(map, &list, &n);
+
+  for (int i = 0; i < n; i++) {
+    const char *name = pango_font_family_get_name(list[i]);
+    gboolean dup = FALSE;
+    for (guint j = 0; j < out->len && !dup; j++)
+      dup = g_strcmp0(g_ptr_array_index(out, j), name) == 0;
+    if (!dup)
+      g_ptr_array_add(out, g_strdup(name));
+  }
+  g_free(list);
+
+  g_ptr_array_add(out, NULL);
+  families = (char **) g_ptr_array_free(out, FALSE);
+  return (const char *const *) families;
+}
+
+static void
+apply_font(KpWindow *self)
+{
+  KpToolContext *ctx = kp_canvas_get_context(self->canvas);
+
+  const char *family = ctx->text_family ? ctx->text_family : "Sans";
+  GObject *item = gtk_drop_down_get_selected_item(GTK_DROP_DOWN(self->font_family));
+  if (GTK_IS_STRING_OBJECT(item))
+    family = gtk_string_object_get_string(GTK_STRING_OBJECT(item));
+
+  double size = gtk_spin_button_get_value(GTK_SPIN_BUTTON(self->font_size));
+
+  g_free(ctx->text_family);
+  ctx->text_family = g_strdup(family);
+  ctx->text_size = size;
+
+  /* Restyle the box that is open, the way kpToolTextChangeStyleCommand does -
+   * the font changes the text you have already typed, not just the next char. */
+  if (ctx->text) {
+    kp_text_box_set_font(ctx->text, family, size);
+    gtk_widget_queue_draw(GTK_WIDGET(self->canvas));
+  }
+}
+
+static void
+on_font_family_changed(GObject *obj, GParamSpec *pspec, gpointer user_data)
+{
+  (void) obj; (void) pspec;
+  apply_font(KP_WINDOW(user_data));
+}
+
+static void
+on_font_size_changed(GtkSpinButton *spin, gpointer user_data)
+{
+  (void) spin;
+  apply_font(KP_WINDOW(user_data));
+}
+
+static void
+on_primary_color_changed(GObject *button, GParamSpec *pspec, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) pspec;
+  if (!KP_IS_CANVAS(self->canvas))   /* the notify can arrive during teardown */
+    return;
+  const GdkRGBA *rgba = gtk_color_dialog_button_get_rgba(GTK_COLOR_DIALOG_BUTTON(button));
+  if (rgba)
+    kp_canvas_get_context(self->canvas)->primary = rgba_to_color(rgba);
+}
+
+static void
+on_secondary_color_changed(GObject *button, GParamSpec *pspec, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) pspec;
+  if (!KP_IS_CANVAS(self->canvas))
+    return;
+  const GdkRGBA *rgba = gtk_color_dialog_button_get_rgba(GTK_COLOR_DIALOG_BUTTON(button));
+  if (rgba)
+    kp_canvas_get_context(self->canvas)->secondary = rgba_to_color(rgba);
+}
+
+/* Tool selection is a single stateful action whose state is the tool id. A
+ * GtkToggleButton bound to it is active exactly when its target equals the
+ * state, which gives KolourPaint's exclusive palette for free - the old
+ * hand-rolled "toggled" handler only ever turned buttons *on*, so every tool
+ * you clicked stayed pressed alongside the others. */
+static void
+action_tool(GSimpleAction *action, GVariant *parameter, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+
+  KpTool *tool = kp_tool_find(g_variant_get_string(parameter, NULL));
+  if (!tool)
+    return;
+
+  self->tool = tool;
+  kp_canvas_set_tool(self->canvas, tool);   /* commits an open text box */
+  g_simple_action_set_state(action, parameter);
+
+  if (self->text_options)
+    gtk_widget_set_visible(self->text_options, strcmp(tool->id, "text") == 0);
+
+  update_status(self);
+}
+
+/* ------------------------------------------------------- color palette */
+
+/* KolourPaint's default palette is KDE's 40-colour set (colors/40.colors):
+ * eight greys, then one group per hue from darkest to lightest. Laid out the
+ * same way here - a column per hue group - so the grid reads like the
+ * original rather than as a rainbow strip. */
+typedef struct { const char *name; guint8 r, g, b; } KpPaletteColor;
+
+static const KpPaletteColor kp_palette[] = {
+  /* greys */
+  { "Black", 0, 0, 0 }, { "Almost black", 48, 48, 48 },
+  { "Very dark gray", 88, 88, 88 }, { "Dark gray", 128, 128, 128 },
+  { "Mid gray", 160, 160, 160 }, { "Light gray", 195, 195, 195 },
+  { "Very light gray", 220, 220, 220 }, { "White", 255, 255, 255 },
+  /* reds */
+  { "Very dark red", 64, 0, 0 }, { "Dark red", 128, 0, 0 },
+  { "Mid red", 192, 0, 0 }, { "Red", 255, 0, 0 },
+  { "Light red", 255, 192, 192 },
+  /* greens */
+  { "Very dark green", 0, 64, 0 }, { "Dark green", 0, 128, 0 },
+  { "Mid green", 0, 192, 0 }, { "Green", 0, 255, 0 },
+  { "Light green", 192, 255, 192 },
+  /* blues */
+  { "Dark blue", 0, 0, 128 }, { "Mid blue", 0, 0, 192 },
+  { "Blue", 0, 0, 255 }, { "Light blue", 192, 192, 255 },
+  /* yellows */
+  { "Very dark yellow", 64, 64, 0 }, { "Dark yellow", 128, 128, 0 },
+  { "Mid yellow", 192, 192, 0 }, { "Yellow", 255, 255, 0 },
+  { "Light yellow", 255, 255, 192 },
+  /* cyans */
+  { "Very dark cyan", 0, 64, 64 }, { "Dark cyan", 0, 128, 128 },
+  { "Mid cyan", 0, 192, 192 }, { "Cyan", 0, 255, 255 },
+  { "Light cyan", 192, 255, 255 },
+  /* magentas */
+  { "Dark magenta", 128, 0, 128 }, { "Mid magenta", 192, 0, 192 },
+  { "Magenta", 255, 0, 255 }, { "Light magenta", 255, 192, 255 },
+  /* oranges */
+  { "Dark orange", 192, 88, 0 }, { "Orange", 255, 128, 0 },
+  { "Light orange", 255, 168, 88 }, { "Very light orange", 255, 220, 168 },
+};
+
+#define KP_PALETTE_COLUMNS 8   /* greys, red, green, blue, yellow, cyan, magenta, orange */
+#define KP_PALETTE_ROWS    8   /* the grey column is the tallest */
+#define KP_PALETTE_TOOL_COLUMNS 2  /* KolourPaint's tool palette is two wide */
+
+/* Column boundaries in kp_palette[]: where each hue group starts. */
+static const guint8 kp_palette_column_start[KP_PALETTE_COLUMNS + 1] = {
+  0, 8, 13, 18, 22, 27, 32, 36, 40
+};
+
+typedef struct { KpWindow *win; KpColor color; } KpCell;
+
+static void
+cell_draw(GtkDrawingArea *area, cairo_t *cr, int w, int h, gpointer data)
+{
+  (void) area;
+  KpCell *cell = data;
+  GdkRGBA rgba = color_to_rgba(cell->color);
+
+  gdk_cairo_set_source_rgba(cr, &rgba);
+  cairo_rectangle(cr, 0, 0, w, h);
+  cairo_fill(cr);
+
+  /* white and near-white cells would otherwise vanish into the chrome */
+  cairo_set_line_width(cr, 1.0);
+  cairo_set_source_rgba(cr, 0, 0, 0, 0.4);
+  cairo_rectangle(cr, 0.5, 0.5, w - 1, h - 1);
+  cairo_stroke(cr);
+}
+
+static void
+cell_left_clicked(GtkGestureClick *g, int n, double x, double y, gpointer data)
+{
+  (void) g; (void) n; (void) x; (void) y;
+  KpCell *cell = data;
+  GdkRGBA rgba = color_to_rgba(cell->color);
+  gtk_color_dialog_button_set_rgba(GTK_COLOR_DIALOG_BUTTON(cell->win->primary_button), &rgba);
+}
+
+static void
+cell_right_clicked(GtkGestureClick *g, int n, double x, double y, gpointer data)
+{
+  (void) g; (void) n; (void) x; (void) y;
+  KpCell *cell = data;
+  GdkRGBA rgba = color_to_rgba(cell->color);
+  gtk_color_dialog_button_set_rgba(GTK_COLOR_DIALOG_BUTTON(cell->win->secondary_button), &rgba);
+}
+
+static GtkWidget *
+color_cell(KpWindow *self, KpColor c, const char *name)
+{
+  KpCell *cell = g_new0(KpCell, 1);
+  cell->win = self;
+  cell->color = c;
+
+  GtkWidget *b = gtk_button_new();
+  gtk_widget_add_css_class(b, "kpaint-cell");
+  char *tip = g_strdup_printf(_("%s\nclick: primary color, right click: secondary color"), name);
+  gtk_widget_set_tooltip_text(b, tip);
+  g_free(tip);
+
+  GtkWidget *area = gtk_drawing_area_new();
+  gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(area), 20);
+  gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(area), 18);
+  gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(area), cell_draw, cell, g_free);
+  gtk_button_set_child(GTK_BUTTON(b), area);
+
+  GtkGesture *left = gtk_gesture_click_new();
+  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(left), GDK_BUTTON_PRIMARY);
+  g_signal_connect(left, "pressed", G_CALLBACK(cell_left_clicked), cell);
+  gtk_widget_add_controller(b, GTK_EVENT_CONTROLLER(left));
+
+  GtkGesture *right = gtk_gesture_click_new();
+  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(right), GDK_BUTTON_SECONDARY);
+  g_signal_connect(right, "pressed", G_CALLBACK(cell_right_clicked), cell);
+  gtk_widget_add_controller(b, GTK_EVENT_CONTROLLER(right));
+
+  return b;
+}
+
+/* The tool glyphs are ours (data/icons): Adwaita has no drawing-tool icons.
+ * Two search paths so the app works both installed and straight out of the
+ * build tree. */
+static void
+ensure_tool_icons(void)
+{
+  GtkIconTheme *theme = gtk_icon_theme_get_for_display(gdk_display_get_default());
+#ifdef KP_ICON_DIR_BUILD
+  gtk_icon_theme_add_search_path(theme, KP_ICON_DIR_BUILD);
+#endif
+#ifdef KP_ICON_DIR_INSTALL
+  gtk_icon_theme_add_search_path(theme, KP_ICON_DIR_INSTALL);
+#endif
+}
+
+static void
+install_css(void)
+{
+  static const char *css =
+    "box.kpaint-sidebar { padding: 8px; min-width: 200px;\n"
+    "                     border-right: 1px solid alpha(currentColor, 0.15); }\n"
+    "button.kpaint-cell { padding: 0; min-width: 20px; min-height: 18px; }\n"
+    "button.kpaint-cell:hover { outline: 2px solid alpha(currentColor, 0.6); outline-offset: -2px; }\n";
+
+  static gboolean done = FALSE;
+  if (done)
+    return;
+  done = TRUE;
+
+  GtkCssProvider *provider = gtk_css_provider_new();
+  gtk_css_provider_load_from_string(provider, css);
+  gtk_style_context_add_provider_for_display(gdk_display_get_default(),
+                                             GTK_STYLE_PROVIDER(provider),
+                                             GTK_STYLE_PROVIDER_PRIORITY_THEME);
+  g_object_unref(provider);
+}
+
+/* ------------------------------------------------------------- building */
+
+static GtkWidget *
+icon_button(const char *icon, const char *tip, const char *action)
+{
+  GtkWidget *b = gtk_button_new_from_icon_name(icon);
+  gtk_widget_set_tooltip_text(b, tip);
+  if (action)
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(b), action);
+  return b;
+}
+
+/* KolourPaint keeps Edit and Image as real menus; a single popover holds the
+ * same commands here. */
+static GMenuModel *
+build_menu(void)
+{
+  GMenu *menu = g_menu_new();
+
+  GMenu *edit = g_menu_new();
+  g_menu_append(edit, _("Select All"),     "win.select-all");
+  g_menu_append(edit, _("Deselect"),       "win.deselect");
+  g_menu_append(edit, _("Cut"),            "win.cut");
+  g_menu_append(edit, _("Copy"),           "win.copy");
+  g_menu_append(edit, _("Paste"),          "win.paste");
+  g_menu_append(edit, _("Delete Selection"), "win.delete-selection");
+  g_menu_append_submenu(menu, _("Edit"), G_MENU_MODEL(edit));
+
+  GMenu *image = g_menu_new();
+  g_menu_append(image, _("Crop To Selection"), "win.crop");
+  g_menu_append(image, _("Auto Crop"), "win.auto-crop");
+  g_menu_append(image, _("Flip Horizontally"), "win.flip::h");
+  g_menu_append(image, _("Flip Vertically"),   "win.flip::v");
+  g_menu_append(image, _("Rotate 90°"),        "win.rotate::90");
+  g_menu_append(image, _("Rotate 180°"),       "win.rotate::180");
+  g_menu_append(image, _("Rotate 270°"),       "win.rotate::270");
+  g_menu_append(image, _("Resize Image…"),     "win.resize");
+  g_menu_append_submenu(menu, _("Image"), G_MENU_MODEL(image));
+
+  GMenu *colors = g_menu_new();
+  g_menu_append(colors, _("Invert Colors"),          "win.invert");
+  g_menu_append(colors, _("Reduce To Grayscale"),    "win.grayscale");
+  g_menu_append(colors, _("Convert To Black And White"), "win.black-white");
+  g_menu_append(colors, _("Blur"),                   "win.blur");
+  g_menu_append(colors, _("Clear"),                  "win.clear");
+  g_menu_append(colors, _("More Effects…"),         "win.more-effects");
+  g_menu_append_submenu(menu, _("Colors"), G_MENU_MODEL(colors));
+
+  return G_MENU_MODEL(menu);
+}
+
+static void
+kp_window_init(KpWindow *self)
+{
+  self->cancellable = g_cancellable_new();
+  self->history = kp_history_new(KP_HISTORY_DEFAULT_BUDGET);
+  self->doc = kp_document_new(800, 600);
+
+  ensure_tool_icons();
+  install_css();
+
+  GtkWidget *toolbar_view = adw_toolbar_view_new();
+  adw_application_window_set_content(ADW_APPLICATION_WINDOW(self), toolbar_view);
+
+  /* --- header bar --- */
+  GtkWidget *header = adw_header_bar_new();
+  self->title = ADW_WINDOW_TITLE(adw_window_title_new(NULL, NULL));
+  adw_header_bar_set_title_widget(ADW_HEADER_BAR(header), GTK_WIDGET(self->title));
+
+  adw_header_bar_pack_start(ADW_HEADER_BAR(header),
+                            icon_button("document-new-symbolic", _("New"), "win.new"));
+  adw_header_bar_pack_start(ADW_HEADER_BAR(header),
+                            icon_button("document-open-symbolic", _("Open…"), "win.open"));
+  adw_header_bar_pack_start(ADW_HEADER_BAR(header),
+                            icon_button("document-save-symbolic", _("Save"), "win.save"));
+
+  GdkRGBA white = color_to_rgba(kp_color_new(255, 255, 255, 255));
+  GdkRGBA black = color_to_rgba(kp_color_new(0, 0, 0, 255));
+
+  /* Colors live in the options bar next to the brush.
+   *
+   * Two things bite here. The dialog is a construct-only-ish property that the
+   * button needs: pass NULL and every click answers "assertion
+   * 'GTK_IS_COLOR_DIALOG (...)' failed". And gtk_color_dialog_button_new()
+   * *steals* the reference it is handed (its body ends in
+   * g_clear_object (&dialog)), so handing one dialog to two buttons leaves the
+   * first with nothing and the second window teardown walks over the freed
+   * object. Ref it per button. */
+  self->color_dialog = gtk_color_dialog_new();
+  gtk_color_dialog_set_with_alpha(self->color_dialog, FALSE);   /* paint colors are opaque */
+
+  self->secondary_button = gtk_color_dialog_button_new(g_object_ref(self->color_dialog));
+  gtk_color_dialog_button_set_rgba(GTK_COLOR_DIALOG_BUTTON(self->secondary_button), &white);
+  gtk_widget_set_tooltip_text(self->secondary_button, _("Secondary color (right click)"));
+  g_signal_connect(self->secondary_button, "notify::rgba", G_CALLBACK(on_secondary_color_changed), self);
+
+  self->primary_button = gtk_color_dialog_button_new(g_object_ref(self->color_dialog));
+  gtk_color_dialog_button_set_rgba(GTK_COLOR_DIALOG_BUTTON(self->primary_button), &black);
+  gtk_widget_set_tooltip_text(self->primary_button, _("Primary color"));
+  g_signal_connect(self->primary_button, "notify::rgba", G_CALLBACK(on_primary_color_changed), self);
+
+  self->redo_button = icon_button("edit-redo-symbolic", _("Redo"), "win.redo");
+  self->undo_button = icon_button("edit-undo-symbolic", _("Undo"), "win.undo");
+  gtk_widget_set_name(self->redo_button, "kp-redo");
+  gtk_widget_set_name(self->undo_button, "kp-undo");
+  GtkWidget *menu_button = gtk_menu_button_new();
+  gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(menu_button), "open-menu-symbolic");
+  gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(menu_button), build_menu());
+  gtk_widget_set_tooltip_text(menu_button, _("Edit and Image"));
+  adw_header_bar_pack_end(ADW_HEADER_BAR(header), menu_button);
+
+  adw_header_bar_pack_end(ADW_HEADER_BAR(header), self->redo_button);
+  adw_header_bar_pack_end(ADW_HEADER_BAR(header), self->undo_button);
+
+  /* Zoom lives in the status bar, as it does in KolourPaint. The header bar
+   * was carrying too much: at a small window width the window controls went
+   * negative ("reported min width -92" from GtkWindowControls). */
+
+  adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar_view), header);
+
+  /* --- tool palette (left, two columns, icons: KolourPaint's shape) --- */
+  GtkWidget *sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+  gtk_widget_add_css_class(sidebar, "kpaint-sidebar");
+  /* Without this the sidebar inherits GTK's compute-from-content hexpand and a
+   * GtkScale's generous natural width drags the palette out to half the window
+   * (measured: 619px instead of 217px). */
+  gtk_widget_set_hexpand(sidebar, FALSE);
+
+  GtkWidget *grid = gtk_grid_new();
+  gtk_grid_set_column_homogeneous(GTK_GRID(grid), TRUE);
+  gtk_grid_set_column_spacing(GTK_GRID(grid), 3);
+  gtk_grid_set_row_spacing(GTK_GRID(grid), 3);
+
+  int i = 0;
+  for (const GList *l = kp_tools(); l; l = l->next, i++) {
+    KpTool *t = l->data;
+
+    GtkWidget *b = gtk_toggle_button_new();
+    GtkWidget *img = gtk_image_new_from_icon_name(t->icon_name ? t->icon_name : "image-missing");
+    gtk_image_set_pixel_size(GTK_IMAGE(img), 20);
+    gtk_button_set_child(GTK_BUTTON(b), img);
+
+    char *tip = t->shortcut ? g_strdup_printf(_("%s (Alt+%s)"), t->label, t->shortcut)
+                            : g_strdup(t->label);
+    gtk_widget_set_tooltip_text(b, tip);
+    g_free(tip);
+
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(b), "win.tool");
+    gtk_actionable_set_action_target(GTK_ACTIONABLE(b), "s", t->id);
+
+    gtk_grid_attach(GTK_GRID(grid), b, i % KP_PALETTE_TOOL_COLUMNS, i / KP_PALETTE_TOOL_COLUMNS, 1, 1);
+  }
+  gtk_box_append(GTK_BOX(sidebar), grid);
+
+  /* --- tool options (under the palette, as in KolourPaint) --- */
+  GtkWidget *options = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+
+  GtkWidget *brush_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+  GtkWidget *brush_label = gtk_label_new(_("Width"));
+  gtk_widget_add_css_class(brush_label, "dim-label");
+  GtkWidget *brush = gtk_spin_button_new_with_range(1, 64, 1);
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(brush), 3);
+  gtk_widget_set_hexpand(brush, TRUE);
+  gtk_widget_set_tooltip_text(brush, _("Brush width (px)"));
+  gtk_widget_set_name(brush, "kp-brush-width");   /* also a CSS hook */
+  g_signal_connect(brush, "value-changed", G_CALLBACK(on_brush_width_changed), self);
+  gtk_box_append(GTK_BOX(brush_row), brush_label);
+  gtk_box_append(GTK_BOX(brush_row), brush);
+  gtk_box_append(GTK_BOX(options), brush_row);
+
+  GtkWidget *sim_label = gtk_label_new(_("Color similarity"));
+  gtk_widget_add_css_class(sim_label, "dim-label");
+  gtk_widget_set_halign(sim_label, GTK_ALIGN_START);
+  gtk_box_append(GTK_BOX(options), sim_label);
+
+  GtkWidget *sim = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0, 255, 1);
+  gtk_range_set_value(GTK_RANGE(sim), 0);
+  gtk_widget_set_tooltip_text(sim,
+    _("How far a pixel may be from the clicked color and still be filled or erased "
+      "(KolourPaint's color similarity)"));
+  gtk_widget_set_name(sim, "kp-similarity");
+  g_signal_connect(sim, "value-changed", G_CALLBACK(on_similarity_changed), self);
+  gtk_box_append(GTK_BOX(options), sim);
+
+  GtkWidget *fill = gtk_check_button_new_with_label(_("Fill shapes"));
+  gtk_widget_set_name(fill, "kp-fill-shapes");
+  g_signal_connect(fill, "toggled", G_CALLBACK(on_fill_toggled), self);
+  gtk_box_append(GTK_BOX(options), fill);
+
+  /* --- text options: KolourPaint shows these only for the text tool --- */
+  GtkWidget *text_opts = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+
+  GtkWidget *family_label = gtk_label_new(_("Font"));
+  gtk_widget_add_css_class(family_label, "dim-label");
+  gtk_widget_set_halign(family_label, GTK_ALIGN_START);
+  gtk_box_append(GTK_BOX(text_opts), family_label);
+
+  self->font_family = gtk_drop_down_new_from_strings((const char *const *) font_families());
+  gtk_widget_set_name(self->font_family, "kp-font-family");
+  gtk_drop_down_set_enable_search(GTK_DROP_DOWN(self->font_family), TRUE);
+  gtk_widget_set_tooltip_text(self->font_family, _("Font family"));
+  g_signal_connect(self->font_family, "notify::selected", G_CALLBACK(on_font_family_changed), self);
+  gtk_box_append(GTK_BOX(text_opts), self->font_family);
+
+  GtkWidget *size_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+  GtkWidget *size_label = gtk_label_new(_("Size"));
+  gtk_widget_add_css_class(size_label, "dim-label");
+  self->font_size = gtk_spin_button_new_with_range(1, 72, 1);
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(self->font_size), 12);
+  gtk_widget_set_hexpand(self->font_size, TRUE);
+  gtk_widget_set_tooltip_text(self->font_size, _("Font size (points)"));
+  gtk_widget_set_name(self->font_size, "kp-font-size");
+  g_signal_connect(self->font_size, "value-changed", G_CALLBACK(on_font_size_changed), self);
+  gtk_box_append(GTK_BOX(size_row), size_label);
+  gtk_box_append(GTK_BOX(size_row), self->font_size);
+  gtk_box_append(GTK_BOX(text_opts), size_row);
+
+  gtk_widget_set_visible(text_opts, FALSE);
+  self->text_options = text_opts;
+  gtk_box_append(GTK_BOX(sidebar), text_opts);
+
+  gtk_box_append(GTK_BOX(sidebar), options);
+
+  /* --- color palette --- */
+  GtkWidget *colors = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+
+  GtkWidget *current = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_widget_add_css_class(current, "linked");
+  gtk_box_append(GTK_BOX(current), self->secondary_button);
+  gtk_box_append(GTK_BOX(current), self->primary_button);
+  gtk_box_append(GTK_BOX(colors), current);
+
+  GtkWidget *cells = gtk_grid_new();
+  gtk_grid_set_column_spacing(GTK_GRID(cells), 1);
+  gtk_grid_set_row_spacing(GTK_GRID(cells), 1);
+  for (int col = 0; col < KP_PALETTE_COLUMNS; col++) {
+    for (int row = 0; row < KP_PALETTE_ROWS; row++) {
+      int idx = kp_palette_column_start[col] + row;
+      if (idx >= kp_palette_column_start[col + 1])
+        continue;   /* hue groups are shorter than the grey column */
+      const KpPaletteColor *pc = &kp_palette[idx];
+      gtk_grid_attach(GTK_GRID(cells),
+                      color_cell(self, kp_color_new(pc->r, pc->g, pc->b, 255), pc->name),
+                      col, row, 1, 1);
+    }
+  }
+  gtk_box_append(GTK_BOX(colors), cells);
+
+  gtk_box_append(GTK_BOX(sidebar), colors);
+
+  /* --- canvas --- */
+  self->canvas = KP_CANVAS(kp_canvas_new());
+  self->scrolled = gtk_scrolled_window_new();
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(self->scrolled),
+                                 GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(self->scrolled), GTK_WIDGET(self->canvas));
+
+  /* A floor on the window size so an empty canvas never squeezes the sidebar.
+   * (GtkWindowControls still measures negative once at startup, before the
+   * first allocation - upstream noise, not something this floor can prevent.) */
+  gtk_scrolled_window_set_min_content_width(GTK_SCROLLED_WINDOW(self->scrolled), 320);
+  gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(self->scrolled), 200);
+
+  self->toasts = ADW_TOAST_OVERLAY(adw_toast_overlay_new());
+  adw_toast_overlay_set_child(self->toasts, self->scrolled);
+
+  GtkWidget *workbench = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_widget_set_vexpand(GTK_WIDGET(self->toasts), TRUE);
+  gtk_widget_set_hexpand(GTK_WIDGET(self->toasts), TRUE);
+  gtk_box_append(GTK_BOX(workbench), sidebar);
+  gtk_box_append(GTK_BOX(workbench), GTK_WIDGET(self->toasts));
+
+  adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar_view), workbench);
+
+  g_signal_connect(self->canvas, "modified", G_CALLBACK(on_canvas_modified), self);
+  g_signal_connect(self->canvas, "cursor-moved", G_CALLBACK(on_cursor_moved), self);
+  g_signal_connect(self->canvas, "selection-changed", G_CALLBACK(on_selection_changed), self);
+
+  /* The polygon tool needs Enter / Backspace / Escape mid-shape. The canvas is
+   * not focusable (the tools are driven by the pointer), so the window listens
+   * in the bubble phase and hands the key to whatever tool is active - a
+   * dialog's own entry sees the key first. */
+  GtkEventController *keys = gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_BUBBLE);
+  g_signal_connect(keys, "key-pressed", G_CALLBACK(on_key_pressed), self);
+  gtk_widget_add_controller(GTK_WIDGET(self), keys);
+  g_signal_connect(self, "close-request", G_CALLBACK(on_close_request), self);
+  g_signal_connect(self, "destroy", G_CALLBACK(on_window_destroy), self);
+
+  /* --- status bar --- */
+  GtkWidget *status = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+  gtk_widget_set_margin_start(status, 12);
+  gtk_widget_set_margin_end(status, 12);
+  gtk_widget_set_margin_top(status, 4);
+  gtk_widget_set_margin_bottom(status, 4);
+
+  self->size_label = gtk_label_new("");
+  self->cursor_label = gtk_label_new("");
+  self->zoom_label = gtk_label_new("");
+  self->history_label = gtk_label_new("");
+  gtk_widget_set_name(self->history_label, "kp-history");   /* also a CSS hook */
+  gtk_widget_add_css_class(self->size_label, "dim-label");
+  gtk_widget_add_css_class(self->cursor_label, "dim-label");
+  gtk_widget_add_css_class(self->history_label, "dim-label");
+  gtk_label_set_width_chars(GTK_LABEL(self->zoom_label), 5);  /* 10% .. 1600% */
+
+  GtkWidget *zoom_in = icon_button("zoom-in-symbolic", _("Zoom in (Ctrl++)"), "win.zoom-in");
+  GtkWidget *zoom_out = icon_button("zoom-out-symbolic", _("Zoom out (Ctrl+-)"), "win.zoom-out");
+  GtkWidget *zoom_fit = icon_button("view-restore-symbolic", _("Fit to Window (Ctrl+Shift+F)"), "win.zoom-fit");
+
+  /* The current level is also the way to the ladder, the way KolourPaint's
+   * editable zoom combobox is. */
+  GtkWidget *zoom_level = gtk_menu_button_new();
+  self->zoom_menu = zoom_level;
+  gtk_menu_button_set_child(GTK_MENU_BUTTON(zoom_level), self->zoom_label);
+  GMenuModel *zoom_model = zoom_menu_model();
+  gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(zoom_level), zoom_model);
+  g_object_unref(zoom_model);          /* the setter took its own ref */
+  gtk_widget_set_tooltip_text(zoom_level, _("Zoom level"));
+
+  GtkWidget *zoom_group = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_widget_add_css_class(zoom_group, "linked");
+  gtk_box_append(GTK_BOX(zoom_group), zoom_out);
+  gtk_box_append(GTK_BOX(zoom_group), zoom_level);
+  gtk_box_append(GTK_BOX(zoom_group), zoom_in);
+  gtk_box_append(GTK_BOX(zoom_group), zoom_fit);
+
+  gtk_box_append(GTK_BOX(status), zoom_group);
+  gtk_box_append(GTK_BOX(status), self->size_label);
+  gtk_box_append(GTK_BOX(status), self->cursor_label);
+  gtk_box_append(GTK_BOX(status), self->history_label);
+  adw_toolbar_view_add_bottom_bar(ADW_TOOLBAR_VIEW(toolbar_view), status);
+
+  /* --- actions --- */
+  static const GActionEntry entries[] = {
+    { "new",      action_new,   NULL, NULL, NULL, { 0 } },
+    { "open",     action_open,  NULL, NULL, NULL, { 0 } },
+    { "save",     action_save,  NULL, NULL, NULL, { 0 } },
+    { "save-as",  action_save_as, NULL, NULL, NULL, { 0 } },
+    { "undo",     action_undo,  NULL, NULL, NULL, { 0 } },
+    { "redo",     action_redo,  NULL, NULL, NULL, { 0 } },
+    { "zoom-in",     action_zoom,     NULL, NULL, NULL, { 0 } },
+    { "zoom-out",    action_zoom,     NULL, NULL, NULL, { 0 } },
+    { "zoom-actual", action_zoom,     NULL, NULL, NULL, { 0 } },
+    { "zoom-fit",    action_zoom,     NULL, NULL, NULL, { 0 } },
+    { "zoom-to",     action_zoom_to,  "x",  NULL, NULL, { 0 } },
+    { "tool",     action_tool,  "s", "\"pen\"", NULL, { 0 } },
+    { "select-all",       action_select_all,       NULL, NULL, NULL, { 0 } },
+    { "deselect",         action_deselect,         NULL, NULL, NULL, { 0 } },
+    { "copy",             action_copy,             NULL, NULL, NULL, { 0 } },
+    { "cut",              action_cut,              NULL, NULL, NULL, { 0 } },
+    { "paste",            action_paste,            NULL, NULL, NULL, { 0 } },
+    { "delete-selection", action_delete_selection, NULL, NULL, NULL, { 0 } },
+    { "crop",             action_crop,             NULL, NULL, NULL, { 0 } },
+    { "flip",             action_flip,             "s",  NULL, NULL, { 0 } },
+    { "rotate",           action_rotate,           "i",  NULL, NULL, { 0 } },
+    { "resize",           action_resize,           NULL, NULL, NULL, { 0 } },
+    { "auto-crop",        action_auto_crop,        NULL, NULL, NULL, { 0 } },
+    { "invert",           action_invert,           NULL, NULL, NULL, { 0 } },
+    { "grayscale",        action_grayscale,        NULL, NULL, NULL, { 0 } },
+    { "black-white",      action_black_white,      NULL, NULL, NULL, { 0 } },
+    { "blur",             action_blur,             NULL, NULL, NULL, { 0 } },
+    { "clear",            action_clear,            NULL, NULL, NULL, { 0 } },
+    { "more-effects",     action_more_effects,     NULL, NULL, NULL, { 0 } },
+  };
+  g_action_map_add_action_entries(G_ACTION_MAP(self), entries, G_N_ELEMENTS(entries), self);
+
+  /* default tool: pen. activate (not change_state) so the handler runs and the
+   * palette button lights up through the action state */
+  GAction *tool_action = g_action_map_lookup_action(G_ACTION_MAP(self), "tool");
+  if (tool_action)
+    g_action_activate(tool_action, g_variant_new_string("pen"));
+
+  kp_canvas_set_image(self->canvas, kp_document_image(self->doc));
+  kp_canvas_set_history(self->canvas, self->history);
+  update_title(self);
+  update_status(self);
+}
+
+/* ------------------------------------------------------------- public */
+
+GtkWidget *
+kp_window_get_zoom_menu(KpWindow *window)
+{
+  return window->zoom_menu;
+}
+
+KpCanvas *
+kp_window_get_canvas(KpWindow *window)
+{
+  return window->canvas;
+}
+
+AdwDialog *
+kp_window_get_confirm_dialog(KpWindow *window)
+{
+  return window->confirm_dialog;
+}
+
+AdwDialog *
+kp_window_get_effects_dialog(KpWindow *window)
+{
+  return window->effects_dialog;
+}
+
+KpDocument *
+kp_window_get_document(KpWindow *window)
+{
+  return window->doc;
+}
+
+GtkWidget *
+kp_window_new(AdwApplication *app)
+{
+  return g_object_new(KP_TYPE_WINDOW, "application", app, NULL);
+}
+
+void
+kp_window_open_file(KpWindow *self, const char *path)
+{
+  g_return_if_fail(KP_IS_WINDOW(self));
+
+  GError *error = NULL;
+  KpDocument *doc = kp_document_load(path, &error);
+  if (!doc) {
+    adw_toast_overlay_add_toast(self->toasts,
+                                adw_toast_new(g_strdup_printf(_("Could not open %s: %s"),
+                                                               path, error ? error->message : "")));
+    g_clear_error(&error);
+    return;
+  }
+
+  set_document(self, doc);
+  kp_canvas_fit(self->canvas, gtk_widget_get_width(self->scrolled),
+                gtk_widget_get_height(self->scrolled));
+}

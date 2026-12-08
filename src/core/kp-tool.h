@@ -1,0 +1,135 @@
+/* kp-tool.h - the tool state machine.
+ *
+ * KolourPaint models tools as a hierarchy (tools/kpTool.h ->
+ * kpAbstractSelectionTool -> kpAbstractImageSelectionTool) whose event handling
+ * is split into Mouse/Keyboard/Other/UserNotifications/Utilities mixins, with
+ * started()/updated()/finished() as the core drag lifecycle. We keep the
+ * lifecycle and drop the depth: a tool is a struct with begin/update/end
+ * (drag tools) or clicked (point tools), plus its own transient state.
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+#ifndef KP_TOOL_H
+#define KP_TOOL_H
+
+#include <glib.h>
+#include "kp-image.h"
+#include "kp-color.h"
+#include "kp-command.h"
+#include "kp-text.h"
+
+typedef enum {
+  KP_PREVIEW_NONE,
+  KP_PREVIEW_RECT,
+  KP_PREVIEW_ELLIPSE,
+  KP_PREVIEW_LINE,
+  KP_PREVIEW_POLYGON,
+  KP_PREVIEW_SELECTION,
+} KpPreviewKind;
+
+typedef struct _KpToolContext KpToolContext;
+
+struct _KpToolContext {
+  KpImage   *image;
+  KpHistory *history;
+
+  /* Tool options - KolourPaint keeps these in per-tool option widgets on the
+   * left of the window; the canvas owns the same values here. */
+  KpColor primary;
+  KpColor secondary;
+  int     similarity;    /* 0..255, the kpColor similarity threshold */
+  int     brush_width;   /* pixels */
+  gboolean fill_shapes;
+
+  /* Text tool options - KolourPaint's font family/size selectors, which only
+   * show while the text tool is the active one. */
+  char   *text_family;
+  double  text_size;     /* points */
+
+  /* The text box being typed into, or NULL. Owned by the text tool; the canvas
+   * draws it (border, text, caret) and the window commits it before anything
+   * reads the image wholesale. KolourPaint's kpToolText::d->text. */
+  KpTextBox *text;
+
+  /* The selection in image coordinates - KolourPaint's kpSelection. Empty when
+   * nothing is selected. The select tool writes it, the canvas draws the
+   * marching ants, and the window's Edit/Image actions read it. */
+  KpRect    selection;
+  gboolean  has_selection;
+
+  /* KolourPaint's floating selection: the selected pixels lifted out of the
+   * image and held on their own, drawn at `selection` while they are out. The
+   * image keeps a hole where they came from, so moving the selection moves
+   * only these pixels - it never rubs a new hole into whatever the last
+   * position was sitting on. NULL when the selection is just a rectangle. */
+  KpImage  *floating;
+
+  /* The polygon tool's rubber band: the vertices so far plus the cursor, in
+   * image coordinates. Owned by the tool, only valid while the preview kind is
+   * KP_PREVIEW_POLYGON. */
+  const KpPoint *preview_poly;
+  int            n_preview_poly;
+
+  /* UI hooks (set by the canvas/window). */
+  void     (*preview) (KpToolContext *ctx, KpPreviewKind kind, KpRect rect, gboolean fill);
+  void     (*changed) (KpToolContext *ctx);
+  void     (*picked)  (KpToolContext *ctx, KpColor c);
+  void     (*selection_changed) (KpToolContext *ctx);   /* not a document edit */
+  /* Put the floating pixels back into the image, as one undoable step. Called
+   * before anything reads the image wholesale - undo, a crop, an effect, a
+   * save - or when a new selection replaces the old one. */
+  void     (*merge_floating) (KpToolContext *ctx, const char *name);
+  gpointer  user_data;
+};
+
+/* Key presses the canvas forwards to the active tool, mapped from keyvals so
+ * the engine stays GTK-free. The polygon tool listens to the first three; the
+ * text tool listens to all of them, and KP_KEY_CHARACTER carries the typed
+ * text as UTF-8. */
+typedef enum {
+  KP_KEY_CONFIRM,        /* Return / Enter - finish the shape, or a new line */
+  KP_KEY_CANCEL,         /* Escape - throw it away */
+  KP_KEY_UNDO_POINT,     /* Backspace - drop the last vertex / delete a char */
+  KP_KEY_DELETE,         /* Delete - forward delete */
+  KP_KEY_LEFT,
+  KP_KEY_RIGHT,
+  KP_KEY_UP,
+  KP_KEY_DOWN,
+  KP_KEY_HOME,
+  KP_KEY_END,
+  KP_KEY_CHARACTER,      /* utf8 carries the typed characters */
+} KpKey;
+
+typedef struct _KpTool KpTool;
+
+struct _KpTool {
+  const char *id;
+  const char *label;
+  const char *icon_name;
+  const char *cursor_name;
+  const char *shortcut;        /* accelerator letter, bound as <alt>x */
+  gboolean    is_point_tool;   /* clicked() instead of begin/update/end */
+
+  void    (*begin)   (KpTool *tool, KpToolContext *ctx, int x, int y, guint button);
+  void    (*update)  (KpTool *tool, KpToolContext *ctx, int x, int y);
+  void    (*end)     (KpTool *tool, KpToolContext *ctx, int x, int y);
+  void    (*clicked) (KpTool *tool, KpToolContext *ctx, int x, int y, guint button);
+  /* The polygon and text tools use this: Enter finishes, Backspace deletes,
+   * Escape cancels, and KP_KEY_CHARACTER carries typed text. Returns whether
+   * the key was consumed (see kp_canvas_key). */
+  gboolean(*key)     (KpTool *tool, KpToolContext *ctx, KpKey key, const char *utf8);
+  /* Called when the tool stops being the active one: a tool with work in
+   * progress (the polygon's vertices) has to drop it. */
+  void    (*cancel)  (KpTool *tool, KpToolContext *ctx);
+
+  /* transient per-stroke state, owned by the tool */
+  gboolean dragging;
+  guint    button;   /* 1 = primary, 3 = secondary */
+  int      start_x, start_y, cur_x, cur_y;
+  void    *stroke;   /* opaque, kp-stroke.c */
+};
+
+const GList *kp_tools(void);            /* GList of KpTool*, in UI order */
+KpTool      *kp_tool_find(const char *id);
+
+#endif /* KP_TOOL_H */

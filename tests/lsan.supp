@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Leaks inside GTK's own dependencies (fontconfig caches, pango shapes) are not
+# ours to fix; keep the suite's leak check focused on kpaint code.
+leak:libfontconfig
+leak:FcValueSave
+leak:libpango
+leak:libharfbuzz
