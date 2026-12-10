@@ -47,6 +47,10 @@ void         kp_canvas_fit(KpCanvas *canvas, int viewport_w, int viewport_h);
 
 void         kp_canvas_set_preview(KpCanvas *canvas, KpPreviewKind kind, KpRect rect, gboolean fill);
 
+/* The rubber band in progress. Either out-param may be NULL. The select tool's
+ * band (KP_PREVIEW_SELECTION) is the selection the next mouse-up will make. */
+void         kp_canvas_get_preview(KpCanvas *canvas, KpPreviewKind *kind, KpRect *rect);
+
 /* The selection lives in the tool context, but the Edit/Image actions want a
  * place to read and write it that also repaints and notifies. An invalid
  * (empty) rect means "no selection". */
@@ -87,6 +91,7 @@ void         kp_canvas_commit_text (KpCanvas *canvas);
  *   "cursor-moved" (gint x, gint y) - image coordinates under the pointer
  *   "modified"                      - the image or history changed
  *   "selection-changed"             - the selection moved or cleared (not an edit)
+ *   "preview-changed"               - the rubber band moved (not an edit)
  */
 
 #endif /* KP_CANVAS_H */

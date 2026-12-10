@@ -20,13 +20,16 @@ Dependencies (Debian names): `libgtk-4-dev` (>= 4.14), `libadwaita-1-dev`
 (>= 1.4), `libgdk-pixbuf-2.0-dev`, `libcairo2-dev`, `libpango1.0-dev`
 (>= 1.44), `meson`, `ninja-build`.
 
-Two test suites:
+## Install - and getting it into the app grid
 
-- **`core`** - the engine alone: no display, no widgets. This is the payoff of
-  keeping `src/core/` GTK-free.
-- **`ui`** - drives `KpCanvas` through `kp_canvas_press/motion/release` (the
-  same entry points the gesture controllers call), builds a real `KpWindow`,
-  renders the canvas to a surface and asserts on the pixels, and checks the
-  accelerator table. Skips itself when there is no display.
+```sh
+./scripts/install-user.sh          # per-user, no root: ~/.local
+sudo meson install -C _build       # system-wide, whatever prefix _build has
+meson uninstall -C _user           # undo the per-user install
+```
 
-`tests/lsan.supp` suppresses fontconfig's own leaks, which are not ours.
+`scripts/install-user.sh` configures a separate `_user` build dir with
+`--prefix=~/.local`, builds, installs and refreshes the caches. `~/.local/share`
+is an XDG data dir gnome-shell scans, so the launcher shows up in the overview
+without a logout; search for "kpaint".
+

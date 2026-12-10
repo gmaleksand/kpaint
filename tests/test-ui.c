@@ -878,6 +878,182 @@ test_drag_renders_at_the_cursor(void)
   g_object_unref(app);
 }
 
+static GtkWidget *
+widget_named(GtkWidget *w, const char *name)
+{
+  if (g_strcmp0(gtk_widget_get_name(w), name) == 0)
+    return w;
+  for (GtkWidget *ch = gtk_widget_get_first_child(w); ch; ch = gtk_widget_get_next_sibling(ch)) {
+    GtkWidget *found = widget_named(ch, name);
+    if (found)
+      return found;
+  }
+  return NULL;
+}
+
+/* Blue dashes and the yellow underlay showing through the gaps - the two colors
+ * KolourPaint's selection border is made of. */
+static void
+count_ants(cairo_surface_t *s, int x0, int y0, int x1, int y1, int *blue, int *yellow)
+{
+  int r, g, b;
+
+  *blue = *yellow = 0;
+  for (int y = y0; y <= y1; y++)
+    for (int x = x0; x <= x1; x++) {
+      argb_pixel(s, x, y, &r, &g, &b);
+      if (b > 128 && r < 128 && g < 128)
+        (*blue)++;
+      else if (r > 128 && g > 128 && b < 128)
+        (*yellow)++;
+    }
+}
+
+/* The same, but not counting the pixels the selection's resize handles cover:
+ * they are drawn on top of the border, exactly as they are in KolourPaint, and
+ * on a small selection they cover most of it. */
+static void
+count_ants_outside(cairo_surface_t *s, KpRect sel, double zoom, int *blue, int *yellow,
+                   int *cyan)
+{
+  KpRect h[8];
+  int n = kp_selection_handles(sel, zoom, h);
+  int r, g, b;
+
+  int sw = cairo_image_surface_get_width(s), sh = cairo_image_surface_get_height(s);
+  int x0 = MAX((int) floor((sel.x - 2) * zoom), 0);
+  int y0 = MAX((int) floor((sel.y - 2) * zoom), 0);
+  int x1 = MIN((int) ceil((sel.x + sel.w + 1) * zoom), sw - 1);
+  int y1 = MIN((int) ceil((sel.y + sel.h + 1) * zoom), sh - 1);
+
+  /* device pixels, because that is what the border is drawn in: at 400% zoom a
+   * single image pixel covers four of them, and sampling the image grid would
+   * miss three quarters of what is on the screen */
+  *blue = *yellow = *cyan = 0;
+  for (int sy = y0; sy <= y1; sy++)
+    for (int sx = x0; sx <= x1; sx++) {
+      int ix = (int) (sx / zoom), iy = (int) (sy / zoom);
+      gboolean handle = FALSE;
+      for (int i = 0; i < n; i++)
+        if (ix >= h[i].x && iy >= h[i].y && ix < h[i].x + h[i].w && iy < h[i].y + h[i].h)
+          handle = TRUE;
+      argb_pixel(s, sx, sy, &r, &g, &b);
+      if (handle) {
+        if (g > 128 && b > 128 && r < 128)
+          (*cyan)++;
+        continue;
+      }
+      if (b > 128 && r < 128 && g < 128)
+        (*blue)++;
+      else if (r > 128 && g > 128 && b < 128)
+        (*yellow)++;
+    }
+}
+
+/* The rubber band used to be a hairline in the primary color - black by default,
+ * over a canvas that can be any color at all, which is to say invisible. The
+ * finished selection's border was two passes, but only one of them ever reached
+ * the screen: the second stroked a path cairo had already consumed. KolourPaint
+ * drags the band out in the selection's own border (kpPixmapFX::drawStippleRect:
+ * blue dashes over a yellow underlay) and says its size in the status bar while
+ * it moves. */
+static void
+test_rubber_band_is_visible(void)
+{
+  g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL);
+
+  AdwApplication *app = adw_application_new("org.gmaleksand.kpaint.test.band",
+                                            G_APPLICATION_NON_UNIQUE);
+  g_application_register(G_APPLICATION(app), NULL, NULL);
+  KpWindow *win = KP_WINDOW(kp_window_new(app));
+  KpCanvas *c = kp_window_get_canvas(win);
+  KpDocument *doc = kp_window_get_document(win);
+
+  KpImage *img = kp_image_new(80, 60);
+  kp_image_fill_rect(img, (KpRect){ 0, 0, 80, 60 }, kp_color_new(40, 40, 40, 255));
+  kp_document_set_image(doc, img);
+  kp_canvas_set_image(c, img);
+  kp_canvas_set_zoom(c, 1.0);
+  kp_canvas_set_tool(c, kp_tool_find("select"));
+
+  kp_canvas_press(c, 10, 10, 1);
+  kp_canvas_motion(c, 40, 30);
+  g_assert_false(kp_canvas_has_selection(c));      /* still in the making */
+
+  int blue, yellow, r, g, b;
+
+  cairo_surface_t *shot = kp_canvas_render(c, 80, 60);
+  cairo_surface_flush(shot);
+  count_ants(shot, 8, 8, 42, 32, &blue, &yellow);
+
+  argb_pixel(shot, 25, 20, &r, &g, &b);            /* inside the band: untouched */
+  g_assert_cmpint(r, ==, 40);
+  g_assert_cmpint(g, ==, 40);
+  g_assert_cmpint(b, ==, 40);
+  cairo_surface_destroy(shot);
+
+  /* A 31 x 21 band has a ~100 pixel border: half blue dashes, half the yellow
+   * underlay showing through the gaps. */
+  g_assert_cmpint(blue, >, 20);
+  g_assert_cmpint(yellow, >, 20);
+
+  /* And the status bar says how big the band is while it is still moving -
+   * KolourPaint's setStatusBarShapeSize. */
+  GtkWidget *size = widget_named(GTK_WIDGET(win), "kp-size");
+  g_assert_nonnull(size);
+  g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(size)), ==, "80 × 60, selection 31 × 21");
+
+  /* Letting go makes it the selection, and the border does not move: band and
+   * selection are drawn by the same code, which is the whole point. */
+  kp_canvas_release(c, 40, 30);
+  g_assert_true(kp_canvas_has_selection(c));
+  KpRect sel = kp_canvas_get_selection(c);
+  g_assert_cmpint(sel.x, ==, 10);
+  g_assert_cmpint(sel.w, ==, 31);
+  g_assert_cmpint(sel.h, ==, 21);
+
+  shot = kp_canvas_render(c, 80, 60);
+  cairo_surface_flush(shot);
+  int cyan;
+  count_ants_outside(shot, sel, 1.0, &blue, &yellow, &cyan);
+  cairo_surface_destroy(shot);
+
+  /* The border is still blue over yellow, and the eight grab squares are on
+   * top of it - cyan with a black outline, kpView's handles. They cover a good
+   * part of a 31 x 21 selection's border, which is what they do in
+   * KolourPaint too; what is left between them has to be enough to see. */
+  g_assert_cmpint(blue, >, 15);
+  g_assert_cmpint(yellow, >, 15);
+  g_assert_cmpint(cyan, >, 30);
+
+  /* Zoomed in, the border stays one device pixel of alternating dashes rather
+   * than turning into a blue bar: the ants are sized in screen pixels, and the
+   * half-pixel offset that keeps them on the selection's own edge is scaled by
+   * the zoom too. */
+  kp_canvas_set_zoom(c, 4.0);
+  shot = kp_canvas_render(c, 320, 240);
+  cairo_surface_flush(shot);
+  count_ants_outside(shot, sel, 4.0, &blue, &yellow, &cyan);
+  cairo_surface_destroy(shot);
+  g_assert_cmpint(blue, >, 100);
+  g_assert_cmpint(yellow, >, 100);
+  g_assert_cmpint(cyan, >, 100);
+
+  /* And at a fractional zoom - what "Fit" lands on - the pair still reaches
+   * the screen instead of being antialiased into a grey smear. */
+  kp_canvas_set_zoom(c, 0.67);
+  shot = kp_canvas_render(c, 54, 41);
+  cairo_surface_flush(shot);
+  count_ants_outside(shot, sel, 0.67, &blue, &yellow, &cyan);
+  cairo_surface_destroy(shot);
+  g_assert_cmpint(blue, >, 10);
+  g_assert_cmpint(yellow, >, 10);
+  g_assert_cmpint(cyan, >, 5);
+
+  gtk_window_destroy(GTK_WINDOW(win));
+  g_object_unref(app);
+}
+
 static void
 test_paste_grows_canvas(void)
 {
@@ -1822,6 +1998,412 @@ test_zoom_menu_offers_the_ladder(void)
   g_object_unref(app);
 }
 
+
+/* GTK cancels a drag sequence without ever emitting "released": a second mouse
+ * button joins in (the right-click for a context menu that is not there), the
+ * window manager takes the grab, a touch turns into a swipe. The canvas only
+ * listened for "released", so the tool stayed mid-drag for the rest of the
+ * session - the rubber band followed a bare cursor around the canvas, dragging
+ * the selection along with it. That is what "I'm stuck with the selection"
+ * looks like from the outside. */
+static void
+test_drag_that_never_ended(void)
+{
+  KpImage *img = kp_image_new(80, 60);
+  KpCanvas *c = make_canvas(img, "select");
+
+  kp_canvas_press(c, 10, 10, 1);
+  kp_canvas_motion(c, 40, 30);            /* band out; the release never comes */
+
+  KpPreviewKind kind;
+  KpRect band;
+  kp_canvas_get_preview(c, &kind, &band);
+  g_assert_cmpint(kind, ==, KP_PREVIEW_SELECTION);
+
+  /* The mouse never let go, so the way out is the tool palette. Picking
+   * another tool has to drop the band and stop the old tool's drag. */
+  kp_canvas_set_tool(c, kp_tool_find("pen"));
+  kp_canvas_get_preview(c, &kind, &band);
+  g_assert_cmpint(kind, ==, KP_PREVIEW_NONE);
+  g_assert_false(kp_tool_find("select")->dragging);
+
+  /* Moving the pointer with no button held must not drag anything around. */
+  kp_canvas_motion(c, 60, 50);
+  kp_canvas_motion(c, 20, 20);
+  g_assert_false(kp_canvas_has_selection(c));
+  g_assert_false(kp_tool_find("pen")->dragging);
+
+  /* Back to the select tool. A press that lands while a drag is still open
+   * closes that one first, at the point the pointer last reached, so two
+   * strokes never share one half-built state. */
+  kp_canvas_set_tool(c, kp_tool_find("select"));
+  kp_canvas_press(c, 5, 5, 1);
+  kp_canvas_motion(c, 25, 15);            /* never released */
+  kp_canvas_press(c, 50, 40, 1);          /* arrives mid-drag */
+  g_assert_true(kp_canvas_has_selection(c));
+  KpRect sel = kp_canvas_get_selection(c);
+  g_assert_cmpint(sel.x, ==, 5);
+  g_assert_cmpint(sel.y, ==, 5);
+  g_assert_cmpint(sel.w, ==, 21);
+  g_assert_cmpint(sel.h, ==, 11);
+
+  /* and the new drag owns the selection from here on */
+  kp_canvas_motion(c, 70, 50);
+  kp_canvas_release(c, 70, 50);
+  sel = kp_canvas_get_selection(c);
+  g_assert_cmpint(sel.x, ==, 50);
+  g_assert_cmpint(sel.y, ==, 40);
+  g_assert_cmpint(sel.w, ==, 21);
+  g_assert_cmpint(sel.h, ==, 11);
+  g_assert_false(kp_tool_find("select")->dragging);
+
+  g_object_unref(c);
+  kp_image_free(img);
+}
+
+/* KolourPaint's grab squares are a screen measure, not an image one, and a
+ * selection has to be big enough to carry them. */
+static void
+test_select_handle_sizes(void)
+{
+  KpRect g[8], p[8];
+
+  /* 9 px at 100% zoom */
+  g_assert_cmpint(kp_selection_handles((KpRect){ 0, 0, 100, 100 }, 1.0, g), ==, 9);
+  /* a 44 px selection cannot carry five 9 px handles, so they shrink one at a
+   * time until it can */
+  g_assert_cmpint(kp_selection_handles((KpRect){ 0, 0, 44, 44 }, 1.0, g), ==, 8);
+  /* and below one pixel per five of handle there are none at all, which is what
+   * keeps a tiny selection movable */
+  g_assert_cmpint(kp_selection_handles((KpRect){ 0, 0, 4, 4 }, 1.0, g), ==, 0);
+  /* the side stays 9 screen px when you zoom in - 3 image px at 400% */
+  g_assert_cmpint(kp_selection_handles((KpRect){ 0, 0, 100, 100 }, 4.0, g), ==, 3);
+
+  /* painted a pixel smaller than the area that grabs at 150% and below */
+  g_assert_cmpint(kp_selection_handles_drawn((KpRect){ 0, 0, 100, 100 }, 1.0, p), ==, 9);
+  g_assert_cmpint(p[0].w, ==, 8);
+  g_assert_cmpint(p[0].h, ==, 8);
+  g_assert_cmpint(kp_selection_handles_drawn((KpRect){ 0, 0, 100, 100 }, 2.0, p), ==, 5);
+  g_assert_cmpint(p[0].w, ==, 5);
+
+  /* the corners take precedence where the squares overlap */
+  KpRect sel = { 0, 0, 20, 20 };
+  g_assert_cmpint(kp_selection_handles(sel, 1.0, g), ==, 4);
+  g_assert_cmpint(kp_selection_handle_at(sel, 1.0, g[7].x, g[7].y),
+                  ==, KP_HANDLE_BOTTOM | KP_HANDLE_RIGHT);
+  g_assert_cmpint(kp_selection_handle_at(sel, 1.0, g[7].x + 1, g[7].y + 1),
+                  ==, KP_HANDLE_BOTTOM | KP_HANDLE_RIGHT);
+  g_assert_cmpint(kp_selection_handle_at(sel, 1.0, 10, 0), ==, KP_HANDLE_TOP);
+  g_assert_cmpint(kp_selection_handle_at(sel, 1.0, 100, 100), ==, KP_HANDLE_NONE);
+
+  /* A thin selection: its corner and edge squares overlap, and the corner wins
+   * - "Favour the bottom & right and the corners". */
+  KpRect thin = { 0, 0, 6, 100 };
+  g_assert_cmpint(kp_selection_handles(thin, 1.0, g), ==, 9);
+  g_assert_cmpint(kp_selection_handle_at(thin, 1.0, 5, 0),
+                  ==, KP_HANDLE_TOP | KP_HANDLE_RIGHT);
+}
+
+/* KolourPaint's selection is not just a border: it has eight grab squares you
+ * can drag (kpView::selectionResizeHandlesViewRegion), the pointer changes
+ * shape over each of them (setCursorResizeScale), over the selection itself
+ * (Qt::SizeAllCursor), and nowhere else (crosshair). */
+static void
+test_select_handles_resize(void)
+{
+  KpImage *img = kp_image_new(100, 80);
+  KpCanvas *c = make_canvas(img, "select");
+  kp_canvas_set_zoom(c, 1.0);
+  kp_canvas_set_selection(c, (KpRect){ 10, 10, 40, 30 });
+
+  KpRect h[8];
+  int a = kp_selection_handles(kp_canvas_get_selection(c), 1.0, h);
+  g_assert_cmpint(a, >, 0);                  /* 40 x 30 is large enough */
+
+  /* The pointer says what a press would do. */
+  kp_canvas_motion(c, h[7].x + a / 2, h[7].y + a / 2);      /* bottom right */
+  g_assert_cmpstr(gdk_cursor_get_name(gtk_widget_get_cursor(GTK_WIDGET(c))),
+                  ==, "nwse-resize");
+  kp_canvas_motion(c, h[2].x + a / 2, h[2].y + a / 2);      /* top right    */
+  g_assert_cmpstr(gdk_cursor_get_name(gtk_widget_get_cursor(GTK_WIDGET(c))),
+                  ==, "nesw-resize");
+  kp_canvas_motion(c, h[6].x + a / 2, h[6].y + a / 2);      /* bottom       */
+  g_assert_cmpstr(gdk_cursor_get_name(gtk_widget_get_cursor(GTK_WIDGET(c))),
+                  ==, "ns-resize");
+  kp_canvas_motion(c, h[4].x + a / 2, h[4].y + a / 2);      /* right        */
+  g_assert_cmpstr(gdk_cursor_get_name(gtk_widget_get_cursor(GTK_WIDGET(c))),
+                  ==, "ew-resize");
+  kp_canvas_motion(c, 30, 25);                              /* inside       */
+  g_assert_cmpstr(gdk_cursor_get_name(gtk_widget_get_cursor(GTK_WIDGET(c))),
+                  ==, "move");
+  kp_canvas_motion(c, 90, 70);                              /* outside      */
+  g_assert_cmpstr(gdk_cursor_get_name(gtk_widget_get_cursor(GTK_WIDGET(c))),
+                  ==, "crosshair");
+
+  /* The bottom-right handle: the opposite corner stays where it was. */
+  int hx = h[7].x + a / 2, hy = h[7].y + a / 2;
+  kp_canvas_press(c, hx, hy, 1);
+  kp_canvas_motion(c, hx + 10, hy + 5);
+  kp_canvas_release(c, hx + 10, hy + 5);
+
+  KpRect sel = kp_canvas_get_selection(c);
+  g_assert_cmpint(sel.x, ==, 10);
+  g_assert_cmpint(sel.y, ==, 10);
+  g_assert_cmpint(sel.w, ==, 50);
+  g_assert_cmpint(sel.h, ==, 35);
+
+  /* The top-left handle: this time the origin moves and the far corner does
+   * not. */
+  kp_selection_handles(sel, 1.0, h);
+  kp_canvas_press(c, h[0].x + a / 2, h[0].y + a / 2, 1);
+  kp_canvas_motion(c, h[0].x + a / 2 + 5, h[0].y + a / 2 + 5);
+  kp_canvas_release(c, h[0].x + a / 2 + 5, h[0].y + a / 2 + 5);
+
+  sel = kp_canvas_get_selection(c);
+  g_assert_cmpint(sel.x, ==, 15);
+  g_assert_cmpint(sel.y, ==, 15);
+  g_assert_cmpint(sel.w, ==, 45);
+  g_assert_cmpint(sel.h, ==, 30);
+
+  /* A handle cannot be dragged past the corner it is facing, and not off the
+   * canvas either. */
+  kp_selection_handles(sel, 1.0, h);
+  kp_canvas_press(c, h[7].x + a / 2, h[7].y + a / 2, 1);
+  kp_canvas_motion(c, 0, 0);
+  kp_canvas_release(c, 0, 0);
+  sel = kp_canvas_get_selection(c);
+  g_assert_cmpint(sel.w, ==, 1);
+  g_assert_cmpint(sel.h, ==, 1);
+
+  kp_canvas_set_selection(c, (KpRect){ 90, 60, 10, 20 });
+  kp_selection_handles(kp_canvas_get_selection(c), 1.0, h);
+  kp_canvas_press(c, h[7].x + a / 2, h[7].y + a / 2, 1);
+  kp_canvas_motion(c, 200, 200);
+  kp_canvas_release(c, 200, 200);
+  sel = kp_canvas_get_selection(c);
+  g_assert_cmpint(sel.x + sel.w, <=, 100);
+  g_assert_cmpint(sel.y + sel.h, <=, 80);
+
+  /* A press inside the selection, away from any handle, still moves it. */
+  kp_canvas_set_selection(c, (KpRect){ 10, 10, 40, 30 });
+  kp_canvas_press(c, 30, 25, 1);
+  kp_canvas_motion(c, 40, 35);
+  kp_canvas_release(c, 40, 35);
+  sel = kp_canvas_get_selection(c);
+  g_assert_cmpint(sel.x, ==, 20);
+  g_assert_cmpint(sel.y, ==, 20);
+  g_assert_cmpint(sel.w, ==, 40);
+  g_assert_cmpint(sel.h, ==, 30);
+
+  /* A selection too small for handles stays movable. */
+  kp_canvas_set_selection(c, (KpRect){ 10, 10, 4, 4 });
+  g_assert_cmpint(kp_selection_handles(kp_canvas_get_selection(c), 1.0, h), ==, 0);
+  kp_canvas_press(c, 11, 11, 1);
+  kp_canvas_motion(c, 21, 21);
+  kp_canvas_release(c, 21, 21);
+  g_assert_cmpint(kp_canvas_get_selection(c).x, ==, 20);
+
+  g_object_unref(c);
+  kp_image_free(img);
+}
+
+/* Resizing a selection that has pixels - a floating one - resizes the pixels
+ * with it, which is kpToolSelectionResizeScaleCommand::resizeAndMoveTo(). */
+static void
+test_select_resize_scales_the_pixels(void)
+{
+  KpImage *img = kp_image_new(60, 40);
+  kp_image_fill_rect(img, (KpRect){ 0, 0, 20, 10 }, kp_color_new(255, 0, 0, 255));
+  KpCanvas *c = make_canvas(img, "select");
+  kp_canvas_set_zoom(c, 1.0);
+
+  kp_canvas_set_selection(c, (KpRect){ 0, 0, 20, 10 });
+  kp_canvas_press(c, 10, 5, 1);              /* lift the pixels */
+  kp_canvas_motion(c, 30, 25);
+  kp_canvas_release(c, 30, 25);
+  g_assert_true(kp_canvas_has_floating(c));
+
+  KpRect sel = kp_canvas_get_selection(c);
+  g_assert_cmpint(sel.x, ==, 20);
+  g_assert_cmpint(sel.y, ==, 20);
+
+  KpRect h[8];
+  int a = kp_selection_handles(sel, 1.0, h);
+  g_assert_cmpint(a, >, 0);
+
+  kp_canvas_press(c, h[7].x + a / 2, h[7].y + a / 2, 1);
+  kp_canvas_motion(c, h[7].x + a / 2 + 20, h[7].y + a / 2 + 10);
+  kp_canvas_release(c, h[7].x + a / 2 + 20, h[7].y + a / 2 + 10);
+
+  sel = kp_canvas_get_selection(c);
+  g_assert_cmpint(sel.w, ==, 40);
+  g_assert_cmpint(sel.h, ==, 20);
+
+  KpImage *float_img = kp_canvas_peek_floating(c);
+  g_assert_nonnull(float_img);
+  g_assert_cmpint(kp_image_width(float_img), ==, 40);
+  g_assert_cmpint(kp_image_height(float_img), ==, 20);
+
+  g_object_unref(c);
+  kp_image_free(img);
+}
+
+/* Escape with a selection up and nothing being dragged deselects -
+ * kpAbstractSelectionTool::keyPressEvent() - and the arrow keys nudge the
+ * selection a pixel at a time. */
+static void
+test_select_escape_and_arrows(void)
+{
+  KpImage *img = kp_image_new(60, 40);
+  KpCanvas *c = make_canvas(img, "select");
+  kp_canvas_set_zoom(c, 1.0);
+
+  kp_canvas_set_selection(c, (KpRect){ 5, 5, 20, 20 });
+
+  g_assert_true(kp_canvas_key(c, GDK_KEY_Right, NULL));
+  g_assert_true(kp_canvas_key(c, GDK_KEY_Down, NULL));
+  KpRect sel = kp_canvas_get_selection(c);
+  g_assert_cmpint(sel.x, ==, 6);
+  g_assert_cmpint(sel.y, ==, 6);
+  g_assert_cmpint(sel.w, ==, 20);
+  g_assert_cmpint(sel.h, ==, 20);
+
+  g_assert_true(kp_canvas_key(c, GDK_KEY_Escape, NULL));
+  g_assert_false(kp_canvas_has_selection(c));
+
+  /* Escape with nothing selected is not the select tool's to answer. */
+  g_assert_false(kp_canvas_key(c, GDK_KEY_Escape, NULL));
+
+  /* Escape in the middle of a drag leaves the drag alone. */
+  kp_canvas_press(c, 5, 5, 1);
+  kp_canvas_motion(c, 25, 25);
+  g_assert_false(kp_canvas_key(c, GDK_KEY_Escape, NULL));
+  kp_canvas_release(c, 25, 25);
+  g_assert_true(kp_canvas_has_selection(c));
+
+  g_object_unref(c);
+  kp_image_free(img);
+}
+
+/* Delete and Cut destroy the selection: afterwards there is nothing selected,
+ * the ants are gone, and the Edit items that need a selection are greyed out
+ * again. */
+static void
+test_delete_drops_the_selection(void)
+{
+  g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL);
+
+  AdwApplication *app = adw_application_new("org.gmaleksand.kpaint.test.drop",
+                                            G_APPLICATION_NON_UNIQUE);
+  g_assert_true(g_application_register(G_APPLICATION(app), NULL, NULL));
+
+  KpWindow *win = make_test_window(app);
+  KpCanvas *c = kp_window_get_canvas(win);
+  KpDocument *doc = kp_window_get_document(win);
+
+  KpImage *img = kp_document_image(doc);
+  kp_image_fill_rect(img, (KpRect){ 0, 0, 40, 30 }, kp_color_new(255, 0, 0, 255));
+  kp_canvas_set_tool(c, kp_tool_find("select"));
+  kp_canvas_set_zoom(c, 1.0);
+  kp_canvas_set_selection(c, (KpRect){ 5, 5, 20, 20 });
+
+  g_action_activate(win_action(GTK_WIDGET(win), "delete-selection"), NULL);
+
+  g_assert_false(kp_canvas_has_selection(c));
+  g_assert_cmpuint(kp_image_get_color(img, 10, 10).a, ==, 0);
+
+  /* no ants left on the canvas */
+  cairo_surface_t *shot = kp_canvas_render(c, 40, 30);
+  cairo_surface_flush(shot);
+  int blue, yellow;
+  count_ants(shot, 0, 0, 39, 29, &blue, &yellow);
+  cairo_surface_destroy(shot);
+  g_assert_cmpint(blue, ==, 0);
+  g_assert_cmpint(yellow, ==, 0);
+
+  /* and Cut does the same, after copying */
+  kp_canvas_set_selection(c, (KpRect){ 0, 0, 10, 10 });
+  g_action_activate(win_action(GTK_WIDGET(win), "cut"), NULL);
+  g_assert_false(kp_canvas_has_selection(c));
+
+  gtk_window_destroy(GTK_WINDOW(win));
+  g_object_unref(app);
+}
+
+/* The selection belongs to the Selection tool. Ctrl+A lands in that tool, and
+ * picking any other tool drops the selection - as it does in KolourPaint, where
+ * kpAbstractSelectionTool::end() calls deselectSelection() on the way out - with
+ * floating pixels landing on the canvas rather than vanishing with it. */
+static void
+test_selection_follows_the_tool(void)
+{
+  g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL);
+
+  AdwApplication *app = g_object_new(adw_application_get_type(),
+                                     "application-id", "org.kpaint.TestSelFollowsTool",
+                                     "flags", G_APPLICATION_NON_UNIQUE, NULL);
+  g_application_register(G_APPLICATION(app), NULL, NULL);
+  KpWindow *win = make_test_window(app);
+  KpCanvas *c = kp_window_get_canvas(win);
+  KpDocument *doc = kp_window_get_document(win);
+
+  KpColor white = kp_color_new(255, 255, 255, 255), red = kp_color_new(255, 0, 0, 255);
+  KpImage *img = kp_image_new(40, 30);
+  kp_image_fill_rect(img, (KpRect){ 0, 0, 40, 30 }, white);
+  kp_image_fill_rect(img, (KpRect){ 2, 2, 4, 4 }, red);
+  kp_document_set_image(doc, img);
+  kp_canvas_set_image(c, img);
+  kp_canvas_set_zoom(c, 1.0);
+
+  /* Start in the pen. Ctrl+A selects the whole image and switches to the tool
+   * that can move, resize and drop what was just selected. */
+  kp_canvas_set_tool(c, kp_tool_find("pen"));
+  g_action_activate(win_action(GTK_WIDGET(win), "select-all"), NULL);
+  g_assert_true(kp_canvas_has_selection(c));
+  g_assert_cmpstr(kp_canvas_get_tool(c)->id, ==, "select");
+
+  /* Pick the pen back up and the selection is gone - no border left sitting
+   * over a tool that will not do anything with it. */
+  g_action_activate(win_action(GTK_WIDGET(win), "tool"), g_variant_new_string("pen"));
+  g_assert_cmpstr(kp_canvas_get_tool(c)->id, ==, "pen");
+  g_assert_false(kp_canvas_has_selection(c));
+
+  cairo_surface_t *shot = kp_canvas_render(c, 40, 30);
+  cairo_surface_flush(shot);
+  int ants_blue, ants_yellow;
+  count_ants(shot, 0, 0, 39, 29, &ants_blue, &ants_yellow);
+  cairo_surface_destroy(shot);
+  g_assert_cmpint(ants_blue, ==, 0);
+  g_assert_cmpint(ants_yellow, ==, 0);
+
+  /* A selection that was dragged around is floating. Switching tools puts
+   * those pixels down where they were dragged to; it does not throw them away. */
+  kp_canvas_set_tool(c, kp_tool_find("select"));
+  kp_canvas_set_selection(c, (KpRect){ 2, 2, 4, 4 });
+  kp_canvas_press(c, 3, 3, 1);
+  kp_canvas_motion(c, 13, 13);
+  kp_canvas_release(c, 13, 13);
+  g_assert_true(kp_canvas_has_floating(c));
+
+  g_action_activate(win_action(GTK_WIDGET(win), "tool"), g_variant_new_string("pen"));
+  g_assert_false(kp_canvas_has_floating(c));
+  g_assert_false(kp_canvas_has_selection(c));
+
+  KpImage *image = kp_document_image(doc);
+  g_assert_true(kp_color_equal(kp_image_get_color(image, 12, 12), red));
+  g_assert_cmpint(kp_image_get_color(image, 2, 2).a, ==, 0);   /* the hole it left */
+
+  /* It is the selection appearing that switches, not the shortcut: any
+   * selection put on the canvas asks for the tool that can use it, the way
+   * kpDocument::setSelection() asks kpDocumentEnvironment::switchToCompatibleTool(). */
+  kp_canvas_set_tool(c, kp_tool_find("pen"));
+  kp_canvas_set_selection(c, (KpRect){ 0, 0, 10, 10 });
+  g_assert_cmpstr(kp_canvas_get_tool(c)->id, ==, "select");
+
+  gtk_window_destroy(GTK_WINDOW(win));
+  g_object_unref(app);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1853,6 +2435,14 @@ main(int argc, char **argv)
   g_test_add_func("/ui/select/drag-twice", test_drag_twice_leaves_one_hole);
   g_test_add_func("/ui/paste/undo-lands", test_paste_undo_lands_it);
   g_test_add_func("/ui/drag/rendered", test_drag_renders_at_the_cursor);
+  g_test_add_func("/ui/select/rubber-band", test_rubber_band_is_visible);
+  g_test_add_func("/ui/select/lost-release", test_drag_that_never_ended);
+  g_test_add_func("/ui/select/handles", test_select_handles_resize);
+  g_test_add_func("/ui/select/handle-sizes", test_select_handle_sizes);
+  g_test_add_func("/ui/select/resize-pixels", test_select_resize_scales_the_pixels);
+  g_test_add_func("/ui/select/escape", test_select_escape_and_arrows);
+  g_test_add_func("/ui/select/delete-drops", test_delete_drops_the_selection);
+  g_test_add_func("/ui/select/follows-tool", test_selection_follows_the_tool);
   g_test_add_func("/ui/paste/grows-canvas", test_paste_grows_canvas);
   g_test_add_func("/ui/effects", test_effects);
   g_test_add_func("/ui/effects-dialog", test_effects_dialog);

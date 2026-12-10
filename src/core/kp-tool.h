@@ -57,6 +57,12 @@ struct _KpToolContext {
   KpRect    selection;
   gboolean  has_selection;
 
+  /* The canvas's zoom. The selection's resize handles are a fixed size on
+   * screen (kpView::selectionResizeHandleAtomicSize), so telling a tool where
+   * its handles are - and where the pointer is relative to them - needs the
+   * scale they are being drawn at. */
+  double    zoom;
+
   /* KolourPaint's floating selection: the selected pixels lifted out of the
    * image and held on their own, drawn at `selection` while they are out. The
    * image keeps a hole where they came from, so moving the selection moves
@@ -121,6 +127,10 @@ struct _KpTool {
   /* Called when the tool stops being the active one: a tool with work in
    * progress (the polygon's vertices) has to drop it. */
   void    (*cancel)  (KpTool *tool, KpToolContext *ctx);
+  /* KolourPaint's kpToolSelection::hover(): the pointer's shape says what a
+   * press would do. Returns a named cursor for image point (x, y), or NULL for
+   * the tool's own cursor_name. */
+  const char *(*cursor) (KpTool *tool, KpToolContext *ctx, int x, int y);
 
   /* transient per-stroke state, owned by the tool */
   gboolean dragging;
@@ -131,5 +141,34 @@ struct _KpTool {
 
 const GList *kp_tools(void);            /* GList of KpTool*, in UI order */
 KpTool      *kp_tool_find(const char *id);
+
+/* KolourPaint's kpView::Top/Bottom/Left/Right handle flags. A handle is one or
+ * two of these: a corner is two, an edge handle is one. */
+typedef enum {
+  KP_HANDLE_NONE   = 0,
+  KP_HANDLE_TOP    = 1 << 0,
+  KP_HANDLE_BOTTOM = 1 << 1,
+  KP_HANDLE_LEFT   = 1 << 2,
+  KP_HANDLE_RIGHT  = 1 << 3,
+} KpHandle;
+
+/* The eight grab squares kpView::selectionResizeHandleAtomicSize() puts on a
+ * selection. They are a fixed size on screen - 9..13 px - and they shrink away
+ * one pixel at a time until the selection is large enough to carry them, and
+ * vanish altogether below that; hence the zoom. out[] comes back in the order
+ * top-left, top, top-right, left, right, bottom-left, bottom, bottom-right, and
+ * the return value is the side in image pixels (0: no handles, and out[] is
+ * untouched). */
+int kp_selection_handles   (KpRect sel, double zoom, KpRect out[8]);
+
+/* The same rects at the size they are painted, which at 150% zoom and below is
+ * one pixel smaller than the area that grabs (kpView's low-zoom hack). The
+ * return value is the grab side, as in kp_selection_handles. */
+int kp_selection_handles_drawn (KpRect sel, double zoom, KpRect out[8]);
+
+/* Which handle (x, y) is on, as a KpHandle mask; 0 for none. Corners win over
+ * the edges they share, the way kpView::mouseOnSelectionResizeHandle() favours
+ * them. */
+int kp_selection_handle_at (KpRect sel, double zoom, int x, int y);
 
 #endif /* KP_TOOL_H */

@@ -6,3 +6,4 @@ _asan/
 *.o
 *.a
 compile_commands.json
+_user/

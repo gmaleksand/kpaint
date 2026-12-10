@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 test_core = executable('test-core', files('test-core.c'),
   dependencies: [kpcore_dep],
+  # The icon test reads the source tree: the icons are installed, but a broken
+  # one should fail the build, not show up as a blank launcher.
+  c_args: ['-DKP_ICON_SOURCE_DIR="@0@"'.format(
+    meson.project_source_root() / 'data' / 'icons' / 'hicolor')],
 )
 test('core', test_core)
 

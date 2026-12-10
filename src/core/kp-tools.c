@@ -338,6 +338,8 @@ picker_clicked(KpTool *t, KpToolContext *ctx, int x, int y, guint button)
  * inside the existing selection and drag them. Same here. */
 typedef struct {
   gboolean moving;
+  gboolean resizing;
+  int      handle;      /* KpHandle mask, while resizing */
   gboolean lifted;      /* the pixels are out of the image already */
   gboolean punched;     /* this stroke is the one that made the hole */
   KpImage *before;      /* whole-image snapshot, for the undo command */
@@ -359,6 +361,90 @@ rect_contains(KpRect r, int x, int y)
   return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
 }
 
+/* The eight grab squares of kpView::selectionResizeHandleAtomicSize(). Their
+ * side is a screen measure - 9..13 px whatever the zoom - and they shrink one
+ * at a time until the selection is large enough to carry them (kpView's test:
+ * one side at least five of them long), and disappear below that so that a
+ * small selection stays movable. In image pixels the side is a different number
+ * at every zoom, which is why the zoom is an argument. */
+int
+kp_selection_handles(KpRect sel, double zoom, KpRect out[8])
+{
+  if (!kp_rect_valid(sel) || zoom <= 0.0)
+    return 0;
+
+  int atomic = MIN(13, MAX(9, (int) (zoom * 100.0) / 100));
+  while (atomic > 0 && !(sel.w * zoom >= atomic * 5 || sel.h * zoom >= atomic * 5))
+    atomic--;
+  if (atomic <= 0)
+    return 0;
+
+  /* Round up: a grab square may be a pixel bigger on screen than the 9..13
+   * KolourPaint asks for, but never smaller, and never zero wide. */
+  int a = MAX(1, (int) ceil(atomic / zoom));
+  int x = sel.x, y = sel.y, w = sel.w, h = sel.h;
+
+  out[0] = (KpRect){ x,               y,               a, a };   /* top left     */
+  out[1] = (KpRect){ x + (w - a) / 2, y,               a, a };   /* top          */
+  out[2] = (KpRect){ x + w - a,       y,               a, a };   /* top right    */
+  out[3] = (KpRect){ x,               y + (h - a) / 2, a, a };   /* left         */
+  out[4] = (KpRect){ x + w - a,       y + (h - a) / 2, a, a };   /* right        */
+  out[5] = (KpRect){ x,               y + h - a,       a, a };   /* bottom left  */
+  out[6] = (KpRect){ x + (w - a) / 2, y + h - a,       a, a };   /* bottom       */
+  out[7] = (KpRect){ x + w - a,       y + h - a,       a, a };   /* bottom right */
+  return a;
+}
+
+/* The same eight squares as kp_selection_handles, but the size they are painted
+ * at: kpView::selectionResizeHandlesViewRegion() draws them a screen pixel
+ * smaller than the area that grabs whenever the zoom is 150% or less - "at low
+ * zoom, resize handles will probably be too big and overlap text / cursor / too
+ * much of selection. So limit the _visual_ size of handles at low zoom. The
+ * handles' grab area remains the same for usability". The shrink is one screen
+ * pixel there; here it is one image pixel, which is the same thing at 100% and
+ * at most half a pixel off at 150%. */
+int
+kp_selection_handles_drawn (KpRect sel, double zoom, KpRect out[8])
+{
+  int a = kp_selection_handles(sel, zoom, out);
+  if (a == 0 || zoom > 1.5)
+    return a;
+
+  for (int i = 0; i < 8; i++) {
+    out[i].w = MAX(1, a - 1);
+    out[i].h = MAX(1, a - 1);
+  }
+  return a;
+}
+
+/* kpView::mouseOnSelectionResizeHandle()'s order of preference: "Favour the
+ * bottom & right and the corners", so a corner wins where its square overlaps
+ * an edge's. */
+static const int HANDLE_ORDER[8] = {
+  KP_HANDLE_BOTTOM | KP_HANDLE_RIGHT,
+  KP_HANDLE_TOP    | KP_HANDLE_RIGHT,
+  KP_HANDLE_BOTTOM | KP_HANDLE_LEFT,
+  KP_HANDLE_TOP    | KP_HANDLE_LEFT,
+  KP_HANDLE_RIGHT,
+  KP_HANDLE_BOTTOM,
+  KP_HANDLE_TOP,
+  KP_HANDLE_LEFT,
+};
+static const int HANDLE_SLOT[8] = { 7, 2, 5, 0, 4, 6, 1, 3 };
+
+int
+kp_selection_handle_at(KpRect sel, double zoom, int x, int y)
+{
+  KpRect h[8];
+  if (!kp_selection_handles(sel, zoom, h))
+    return KP_HANDLE_NONE;
+
+  for (int i = 0; i < 8; i++)
+    if (rect_contains(h[HANDLE_SLOT[i]], x, y))
+      return HANDLE_ORDER[i];
+  return KP_HANDLE_NONE;
+}
+
 static void
 sel_state_free(KpSelState *s)
 {
@@ -375,7 +461,24 @@ select_begin(KpTool *t, KpToolContext *ctx, int x, int y, guint button)
   (void) button;
 
   KpSelState *s = g_new0(KpSelState, 1);
-  if (ctx->has_selection && rect_contains(ctx->selection, x, y)) {
+
+  /* kpAbstractSelectionTool::calculateDrawType(): a press on a handle resizes
+   * the selection, a press inside it moves its pixels, and anywhere else
+   * starts a new rubber band. */
+  int handle = ctx->has_selection
+                 ? kp_selection_handle_at(ctx->selection, ctx->zoom, x, y)
+                 : KP_HANDLE_NONE;
+
+  if (handle) {
+    s->resizing = TRUE;
+    s->handle = handle;
+    s->orig = ctx->selection;
+    /* The pixels are scaled from what they were when the drag began, not from
+     * the previous frame of it - kpToolSelectionResizeScaleCommand keeps its
+     * original selection for the same reason. */
+    if (ctx->floating)
+      s->content = kp_image_copy(ctx->floating);
+  } else if (ctx->has_selection && rect_contains(ctx->selection, x, y)) {
     s->moving = TRUE;
     s->orig = ctx->selection;
     s->grab_x = x - s->orig.x;
@@ -405,6 +508,46 @@ select_update(KpTool *t, KpToolContext *ctx, int x, int y)
     return;
 
   int w = kp_image_width(ctx->image), h = kp_image_height(ctx->image);
+
+  if (s->resizing) {
+    /* drawResizeScaleCalculateNewSelectionPosSize(): the dragged edge follows
+     * the cursor, the opposite one does not move, and the selection never
+     * collapses below a pixel. KolourPaint lets a selection hang off the
+     * canvas; ours is clipped to it everywhere else, so the clamp goes here
+     * too and a handle cannot be dragged into nowhere. */
+    int dx = x - t->start_x, dy = y - t->start_y;
+    int l = s->orig.x, tp = s->orig.y;
+    int r = s->orig.x + s->orig.w - 1, b = s->orig.y + s->orig.h - 1;
+
+    if (s->handle & KP_HANDLE_LEFT)   l = CLAMP(l + dx, 0, r);
+    if (s->handle & KP_HANDLE_RIGHT)  r = CLAMP(r + dx, l, w - 1);
+    if (s->handle & KP_HANDLE_TOP)    tp = CLAMP(tp + dy, 0, b);
+    if (s->handle & KP_HANDLE_BOTTOM) b = CLAMP(b + dy, tp, h - 1);
+
+    KpRect n = (KpRect){ l, tp, r - l + 1, b - tp + 1 };
+    if (n.x == ctx->selection.x && n.y == ctx->selection.y &&
+        n.w == ctx->selection.w && n.h == ctx->selection.h)
+      return;
+
+    ctx->selection = n;
+
+    /* Resizing a selection that has content resizes the content with it -
+     * kpToolSelectionResizeScaleCommand::resizeAndMoveTo() smooth-scales it,
+     * which is what a handle drag does in KolourPaint. */
+    if (s->content) {
+      KpImage *scaled = kp_image_scaled(s->content, n.w, n.h, TRUE);
+      if (scaled) {
+        kp_image_free(ctx->floating);
+        ctx->floating = scaled;
+        if (ctx->changed)
+          ctx->changed(ctx);
+      }
+    }
+
+    if (ctx->selection_changed)
+      ctx->selection_changed(ctx);
+    return;
+  }
 
   if (s->moving) {
     /* Once the pixels are lifted they live in the float, not in the stroke. */
@@ -457,6 +600,17 @@ select_end(KpTool *t, KpToolContext *ctx, int x, int y)
   t->stroke = NULL;
   if (!s)
     return;
+
+  if (s->resizing) {
+    select_update(t, ctx, x, y);
+
+    /* Nothing to undo: a border-only resize changes no pixels at all, and the
+     * pixels of a floating selection are still above the canvas rather than in
+     * it - the hole they came out of was punched by an earlier, already
+     * recorded drag. */
+    sel_state_free(s);
+    return;
+  }
 
   if (s->moving) {
     select_update(t, ctx, x, y);
@@ -516,6 +670,78 @@ select_end(KpTool *t, KpToolContext *ctx, int x, int y)
     ctx->selection_changed(ctx);
 
   sel_state_free(s);
+}
+
+/* kpAbstractSelectionTool::keyPressEvent(): Escape with a selection and no drag
+ * in progress pushes the selection onto the document - the floating pixels land
+ * where they are and the border goes away - and the arrow keys nudge it a pixel
+ * at a time. Delete and Cut are the window's, and they drop the selection too. */
+static gboolean
+select_key(KpTool *t, KpToolContext *ctx, KpKey key, const char *utf8)
+{
+  (void) utf8;
+
+  if (key == KP_KEY_CANCEL) {
+    if (!ctx->has_selection || t->dragging)
+      return FALSE;
+    if (ctx->merge_floating)
+      ctx->merge_floating(ctx, NULL);
+    ctx->has_selection = FALSE;
+    ctx->selection = kp_rect_empty();
+    if (ctx->selection_changed)
+      ctx->selection_changed(ctx);
+    return TRUE;
+  }
+
+  int dx = 0, dy = 0;
+  switch (key) {
+    case KP_KEY_LEFT:  dx = -1; break;
+    case KP_KEY_RIGHT: dx =  1; break;
+    case KP_KEY_UP:    dy = -1; break;
+    case KP_KEY_DOWN:  dy =  1; break;
+    default: return FALSE;
+  }
+
+  if (!ctx->has_selection || t->dragging)
+    return FALSE;
+
+  /* The same clamp as a drag: at least one pixel of the selection stays on the
+   * canvas, so nudging cannot push it off the edge and lose it. */
+  KpRect s = ctx->selection;
+  s.x = CLAMP(s.x + dx, -(int) s.w + 1, kp_image_width(ctx->image) - 1);
+  s.y = CLAMP(s.y + dy, -(int) s.h + 1, kp_image_height(ctx->image) - 1);
+  if (s.x == ctx->selection.x && s.y == ctx->selection.y)
+    return TRUE;
+
+  ctx->selection = s;
+  if (ctx->selection_changed)
+    ctx->selection_changed(ctx);
+  return TRUE;
+}
+
+/* hover() + setCursorCreate/Move/ResizeScale(): the pointer takes the shape of
+ * whatever a press would do - resize a handle, move the selection, or start a
+ * new band. Qt's SizeFDiag is the top-left/bottom-right pair and SizeBDiag the
+ * other diagonal; GTK names the same two by the direction they run. */
+static const char *
+select_cursor(KpTool *t, KpToolContext *ctx, int x, int y)
+{
+  (void) t;
+
+  if (!ctx->has_selection)
+    return NULL;
+
+  int h = kp_selection_handle_at(ctx->selection, ctx->zoom, x, y);
+  if (h) {
+    if ((h & (KP_HANDLE_TOP | KP_HANDLE_BOTTOM)) == 0)
+      return "ew-resize";
+    if ((h & (KP_HANDLE_LEFT | KP_HANDLE_RIGHT)) == 0)
+      return "ns-resize";
+    return ((h & KP_HANDLE_TOP) != 0) == ((h & KP_HANDLE_LEFT) != 0)
+             ? "nwse-resize" : "nesw-resize";
+  }
+
+  return rect_contains(ctx->selection, x, y) ? "move" : NULL;
 }
 
 /* -------------------------------------------------------------- spray can */
@@ -951,7 +1177,14 @@ static KpTool tool_rect   = KP_TOOL("rect",   "Rectangle",    "kp-tool-rect-symb
 static KpTool tool_ellipse= KP_TOOL("ellipse","Ellipse",      "kp-tool-ellipse-symbolic","crosshair", "c", FALSE, shape_begin,  ellipse_update,ellipse_end,NULL);
 static KpTool tool_fill   = KP_TOOL("fill",   "Flood Fill",   "kp-tool-fill-symbolic",   "crosshair", "f", TRUE,  NULL, NULL, NULL, fill_clicked);
 static KpTool tool_picker = KP_TOOL("picker", "Color Picker", "kp-tool-picker-symbolic", "crosshair", "i", TRUE,  NULL, NULL, NULL, picker_clicked);
-static KpTool tool_select = KP_TOOL("select", "Selection",    "kp-tool-select-symbolic", "crosshair", "v", FALSE, select_begin, select_update, select_end, NULL);
+/* The one tool whose cursor depends on where the pointer is, so it is spelled
+ * out rather than built with KP_TOOL_KBD. */
+static KpTool tool_select = {
+  .id = "select", .label = "Selection", .icon_name = "kp-tool-select-symbolic",
+  .cursor_name = "crosshair", .shortcut = "v", .is_point_tool = FALSE,
+  .begin = select_begin, .update = select_update, .end = select_end,
+  .key = select_key, .cursor = select_cursor,
+};
 static KpTool tool_polygon= KP_TOOL_KBD("polygon", "Polygon",  "kp-tool-polygon-symbolic","crosshair", "y", FALSE, poly_begin,   poly_update,   poly_end,   poly_key, polygon_clear);
 static KpTool tool_text   = KP_TOOL_KBD("text",    "Text",       "kp-tool-text-symbolic",   "x-text",    "t", FALSE, text_begin,   text_update,   text_end,   text_key, text_commit);
 

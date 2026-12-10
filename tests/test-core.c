@@ -1181,6 +1181,50 @@ test_text_render(void)
   kp_text_box_free(b);
 }
 
+/* ------------------------------------------------------------------ icons */
+
+/* Every glyph the app - and gnome-shell's launcher - draws has to be readable by
+ * gdk-pixbuf, and that is not a given for SVG: gdk-pixbuf hands the librsvg
+ * loader a 256-byte sniff buffer, and a file whose first 256 bytes are still
+ * XML comments makes the loader answer "not an image". The failure is silent -
+ * a blank tile in the app grid, a missing window icon - so check the tree. */
+static void
+check_icon_dir(const char *dir)
+{
+  GError *error = NULL;
+  GDir *d = g_dir_open(dir, 0, &error);
+  if (!d)
+    g_error("cannot open icon dir %s: %s", dir, error ? error->message : "");
+
+  int checked = 0;
+  const char *name;
+  while ((name = g_dir_read_name(d))) {
+    if (!g_str_has_suffix(name, ".svg"))
+      continue;
+
+    char *path = g_build_filename(dir, name, NULL);
+    GdkPixbuf *pb = gdk_pixbuf_new_from_file(path, &error);
+    if (!pb)
+      g_error("icon %s does not load: %s", path, error ? error->message : "");
+    g_assert_cmpint(gdk_pixbuf_get_width(pb), >, 0);
+    g_assert_cmpint(gdk_pixbuf_get_height(pb), >, 0);
+
+    g_clear_object(&pb);
+    g_clear_error(&error);
+    g_free(path);
+    checked++;
+  }
+  g_dir_close(d);
+  g_assert_cmpint(checked, >, 0);
+}
+
+static void
+test_icons_load(void)
+{
+  check_icon_dir(KP_ICON_SOURCE_DIR "/scalable/apps");
+  check_icon_dir(KP_ICON_SOURCE_DIR "/scalable/actions");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1211,5 +1255,6 @@ main(int argc, char **argv)
   g_test_add_func("/text/render", test_text_render);
   g_test_add_func("/document", test_document);
   g_test_add_func("/document/io", test_document_io);
+  g_test_add_func("/icons/load", test_icons_load);
   return g_test_run();
 }

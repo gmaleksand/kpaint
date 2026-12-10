@@ -159,10 +159,22 @@ update_status(KpWindow *self)
 {
   KpImage *img = kp_document_image(self->doc);
 
-  if (kp_canvas_has_selection(self->canvas)) {
-    KpRect sel = kp_canvas_get_selection(self->canvas);
+  /* KolourPaint's status bar has a slot for the shape being dragged out
+   * (kpMainWindow::setStatusBarShapeSize). A rubber band is not a selection
+   * yet, but it is the selection the mouse-up makes, so its size belongs in the
+   * same place the selection's does - that is the number you want while the
+   * band is still moving, not after it landed. */
+  KpPreviewKind kind;
+  KpRect band;
+  kp_canvas_get_preview(self->canvas, &kind, &band);
+  gboolean dragging = kind == KP_PREVIEW_SELECTION && kp_rect_valid(band);
+
+  KpRect sel = kp_canvas_get_selection(self->canvas);
+
+  if (dragging || kp_canvas_has_selection(self->canvas)) {
+    KpRect r = dragging ? band : sel;
     char *size = g_strdup_printf("%d × %d, selection %d × %d",
-                                 kp_image_width(img), kp_image_height(img), sel.w, sel.h);
+                                 kp_image_width(img), kp_image_height(img), r.w, r.h);
     gtk_label_set_text(GTK_LABEL(self->size_label), size);
     g_free(size);
   } else {
@@ -197,6 +209,16 @@ update_status(KpWindow *self)
   gtk_widget_set_sensitive(self->redo_button, kp_history_can_redo(self->history));
 }
 
+/* The rubber band follows the pointer, and so does the size beside it. The
+ * shape tools' previews fire the same signal and change nothing here, but the
+ * pass is a handful of label writes next to the repaint it accompanies. */
+static void
+on_preview_changed(KpCanvas *canvas, gpointer user_data)
+{
+  (void) canvas;
+  update_status(KP_WINDOW(user_data));
+}
+
 static gboolean
 on_key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode,
                GdkModifierType state, gpointer user_data)
@@ -213,7 +235,19 @@ on_key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode,
   if (ch)
     g_unichar_to_utf8(ch, utf8);
 
-  return kp_canvas_key(self->canvas, keyval, utf8[0] ? utf8 : NULL);
+  if (kp_canvas_key(self->canvas, keyval, utf8[0] ? utf8 : NULL))
+    return TRUE;
+
+  /* Escape with a selection up and nothing in progress to cancel: throw the
+   * selection away. The selection tool answers Escape itself (select_key in
+   * kp-tools.c); this is the same answer for every other tool, where there is
+   * no tool to ask. */
+  if (keyval == GDK_KEY_Escape && kp_canvas_has_selection(self->canvas)) {
+    g_action_group_activate_action(G_ACTION_GROUP(self), "deselect", NULL);
+    return TRUE;
+  }
+
+  return FALSE;
 }
 
 /* Every push is an edit, and the title, the discard prompt and the save
@@ -723,6 +757,22 @@ on_selection_changed(KpCanvas *canvas, gpointer user_data)
   set_action_enabled(self, "delete-selection", has);
   set_action_enabled(self, "crop", has);
 
+  /* kpDocument::setSelection() asks kpDocumentEnvironment::switchToCompatibleTool()
+   * to put the document's selection in a tool that can do something with it -
+   * slotToolRectSelection() and friends - unless a selection tool is already
+   * active. That is why Ctrl+A in KolourPaint lands you in the Selection tool:
+   * it is not the shortcut that switches, it is the selection appearing. Doing
+   * it here rather than in each caller is what makes it true for Ctrl+A, a
+   * paste and everything added later. */
+  if (has) {
+    KpTool *tool = kp_canvas_get_tool(canvas);
+    if (tool && strcmp(tool->id, "select") != 0) {
+      GAction *switch_to = g_action_map_lookup_action(G_ACTION_MAP(self), "tool");
+      if (switch_to)
+        g_action_activate(switch_to, g_variant_new_string("select"));
+    }
+  }
+
   update_status(self);
 }
 
@@ -731,6 +781,9 @@ action_select_all(GSimpleAction *action, GVariant *param, gpointer user_data)
 {
   KpWindow *self = KP_WINDOW(user_data);
   (void) action; (void) param;
+
+  /* Nothing to switch to here: on_selection_changed follows
+   * kpDocument::setSelection and lands the selection in the Selection tool. */
   kp_canvas_set_selection(self->canvas, image_rect(self));
 }
 
@@ -769,6 +822,10 @@ clear_selection(KpWindow *self, const char *name)
   push_history(self, kp_command_region_new(name, r, before, after));
   g_free(before);
   g_free(after);
+
+  /* KolourPaint's Delete/Cut destroy the selection, ants and all: afterwards
+   * nothing is selected, and Copy/Cut/Crop grey themselves out again. */
+  kp_canvas_set_selection(self->canvas, kp_rect_empty());
 
   gtk_widget_queue_draw(GTK_WIDGET(self->canvas));
   update_status(self);
@@ -900,11 +957,8 @@ paste_image(KpWindow *self, KpImage *clip)
   self->has_paste_rect = TRUE;
   kp_document_set_modified(self->doc, TRUE);
 
-  /* An outline you cannot drag is decoration. The paste is moved with the
-   * select tool, so switch to it and let the palette light up to match. */
-  GAction *tool = g_action_map_lookup_action(G_ACTION_MAP(self), "tool");
-  if (tool && self->tool != kp_tool_find("select"))
-    g_action_activate(tool, g_variant_new_string("select"));
+  /* An outline you cannot drag is decoration. on_selection_changed switches to
+   * the select tool, as it does for any selection that appears. */
 
   gtk_widget_queue_draw(GTK_WIDGET(self->canvas));
   update_status(self);
@@ -1735,6 +1789,21 @@ action_tool(GSimpleAction *action, GVariant *parameter, gpointer user_data)
   kp_canvas_set_tool(self->canvas, tool);   /* commits an open text box */
   g_simple_action_set_state(action, parameter);
 
+  /* Leaving the Selection tool destroys the selection, which is what
+   * KolourPaint does as well: kpToolToolBar::slotToolButtonClicked() calls the
+   * outgoing tool's endInternal(), kpAbstractSelectionTool::end() finds a
+   * selection and calls pushOntoDocument(), and that is
+   * kpToolSelectionEnvironment::deselectSelection() -> slotDeselect(). A border
+   * outliving the only tool that can move, resize or drop it is decoration you
+   * cannot get rid of.
+   *
+   * KolourPaint's trigger is leaving the selection tool; ours is arriving at
+   * any other one. The two agree everywhere reachable, because every way of
+   * making a selection here (Ctrl+A, a paste) lands in the selection tool
+   * first, so no other tool ever has one to keep. */
+  if (strcmp(tool->id, "select") != 0)
+    kp_canvas_set_selection(self->canvas, kp_rect_empty());
+
   if (self->text_options)
     gtk_widget_set_visible(self->text_options, strcmp(tool->id, "text") == 0);
 
@@ -1952,6 +2021,10 @@ build_menu(void)
 static void
 kp_window_init(KpWindow *self)
 {
+  /* Matches the app id, so the window groups with the launcher in the shell's
+   * alt-tab / dash and picks up the app-grid icon on X11 sessions. */
+  gtk_window_set_icon_name(GTK_WINDOW(self), "org.gmaleksand.kpaint");
+
   self->cancellable = g_cancellable_new();
   self->history = kp_history_new(KP_HISTORY_DEFAULT_BUDGET);
   self->doc = kp_document_new(800, 600);
@@ -2175,6 +2248,7 @@ kp_window_init(KpWindow *self)
   g_signal_connect(self->canvas, "modified", G_CALLBACK(on_canvas_modified), self);
   g_signal_connect(self->canvas, "cursor-moved", G_CALLBACK(on_cursor_moved), self);
   g_signal_connect(self->canvas, "selection-changed", G_CALLBACK(on_selection_changed), self);
+  g_signal_connect(self->canvas, "preview-changed", G_CALLBACK(on_preview_changed), self);
 
   /* The polygon tool needs Enter / Backspace / Escape mid-shape. The canvas is
    * not focusable (the tools are driven by the pointer), so the window listens
@@ -2195,6 +2269,7 @@ kp_window_init(KpWindow *self)
   gtk_widget_set_margin_bottom(status, 4);
 
   self->size_label = gtk_label_new("");
+  gtk_widget_set_name(self->size_label, "kp-size");   /* also a CSS hook */
   self->cursor_label = gtk_label_new("");
   self->zoom_label = gtk_label_new("");
   self->history_label = gtk_label_new("");

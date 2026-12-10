@@ -2,7 +2,8 @@
 #include "kp-canvas.h"
 #include <math.h>
 
-enum { SIGNAL_CURSOR_MOVED, SIGNAL_MODIFIED, SIGNAL_SELECTION_CHANGED, N_SIGNALS };
+enum { SIGNAL_CURSOR_MOVED, SIGNAL_MODIFIED, SIGNAL_SELECTION_CHANGED,
+       SIGNAL_PREVIEW_CHANGED, N_SIGNALS };
 static guint signals[N_SIGNALS];
 
 struct _KpCanvas {
@@ -25,6 +26,10 @@ struct _KpCanvas {
 
   gboolean       pointer_down;
 
+  /* the cursor name currently on the widget, so a hover that changes nothing
+   * does not ask GTK to set it again */
+  const char    *cursor_name;
+
   /* the text caret's blink, while a text box is open */
   guint          caret_timeout;
   gboolean       caret_on;
@@ -39,6 +44,23 @@ struct _KpCanvas {
 };
 
 G_DEFINE_TYPE(KpCanvas, kp_canvas, GTK_TYPE_DRAWING_AREA)
+
+/* The tool's cursor, or the one its cursor() hook asks for at this particular
+ * point ("move" over a selection, "nwse-resize" over a handle). NULL means the
+ * tool's own. Cached, because motion arrives for every pixel the pointer
+ * crosses and re-setting the same name is pure overhead. */
+static void
+set_cursor(KpCanvas *canvas, const char *name)
+{
+  if (!name || !*name)
+    name = (canvas->tool && canvas->tool->cursor_name) ? canvas->tool->cursor_name : "default";
+
+  if (g_strcmp0(canvas->cursor_name, name) == 0)
+    return;
+
+  canvas->cursor_name = g_intern_string(name);
+  gtk_widget_set_cursor_from_name(GTK_WIDGET(canvas), name);
+}
 
 /* ------------------------------------------------------------------ draw */
 
@@ -57,12 +79,69 @@ draw_checkerboard(cairo_t *cr, int w, int h)
   cairo_fill(cr);
 }
 
+/* The border sits on the selection's own edge pixels - kpPixmapFX draws
+ * drawRect(x, y, w - 1, h - 1) - so it never marks a pixel that is not part of
+ * the selection. Half a pixel over is what puts it there: a stroke is centered
+ * on its path, and the pixel-center test cairo applies with antialiasing off
+ * otherwise lands on the pixel to the left and above, i.e. outside. */
+static void
+stipple_rect_path(KpCanvas *canvas, cairo_t *cr, KpRect r)
+{
+  cairo_new_path(cr);
+  cairo_rectangle(cr, r.x + 0.5 / canvas->zoom, r.y + 0.5 / canvas->zoom,
+                  MAX(r.w - 1, 1), MAX(r.h - 1, 1));
+}
+
+/* Marching ants, straight out of KolourPaint's kpPixmapFX::drawStippleRect():
+ * a dashed blue pen laid over a solid yellow one, so the gaps between the dashes
+ * come out yellow (Qt::DashLine is 1 on, 1 off; Blue and Yellow are the two
+ * colors kpAbstractSelection::paintRectangularBorder hands it). The pair
+ * survives whatever is underneath - which is the whole point of a selection
+ * border, and the reason the rubber band gets the same treatment as the
+ * finished selection. */
+static void
+draw_stipple_rect(KpCanvas *canvas, cairo_t *cr, KpRect r)
+{
+  double lw = 1.0 / canvas->zoom;
+
+  cairo_save(cr);
+  /* Hard edges. The ants are a one-pixel device pattern; antialiasing them at
+   * a fractional zoom (67%, a fit) smears the pair into a pale grey line. */
+  cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
+  cairo_set_line_width(cr, lw);
+
+  cairo_set_source_rgb(cr, 1.0, 1.0, 0.0);   /* kpColor::Yellow */
+  stipple_rect_path(canvas, cr, r);
+  cairo_stroke(cr);
+
+  const double dashes[] = { lw, lw };
+  cairo_set_dash(cr, dashes, 2, 0);
+  cairo_set_source_rgb(cr, 0.0, 0.0, 1.0);   /* kpColor::Blue */
+
+  /* The path again, because cairo_stroke() consumes it. That is also why the
+   * two-pass border this replaces only ever reached the screen with one pass on
+   * it, and why a selection was so easy to lose sight of. */
+  stipple_rect_path(canvas, cr, r);
+  cairo_stroke(cr);
+
+  cairo_restore(cr);
+}
+
 static void
 draw_preview(cairo_t *cr, KpCanvas *canvas)
 {
   KpRect r = canvas->preview_rect;
   if (canvas->preview_kind == KP_PREVIEW_NONE || !kp_rect_valid(r))
     return;
+
+  if (canvas->preview_kind == KP_PREVIEW_SELECTION) {
+    /* The band is the selection in the making, so it gets the selection's
+     * border. The tool colors would do the opposite of their job: the primary
+     * is black by default, and a black hairline over a dark canvas is exactly
+     * the barely-visible rubber band this used to be. */
+    draw_stipple_rect(canvas, cr, r);
+    return;
+  }
 
   KpColor c = (canvas->tool && canvas->tool->dragging && canvas->tool->button == 3)
                 ? canvas->ctx.secondary : canvas->ctx.primary;
@@ -108,27 +187,37 @@ draw_preview(cairo_t *cr, KpCanvas *canvas)
   cairo_set_dash(cr, NULL, 0, 0);
 }
 
-/* Marching ants. Two passes - a solid light stroke under a dashed dark one -
- * so the outline stays visible whatever is underneath. */
 static void
 draw_selection(KpCanvas *canvas, cairo_t *cr)
 {
   if (!canvas->ctx.has_selection)
     return;
 
-  KpRect r = canvas->ctx.selection;
-  double lw = 1.0 / canvas->zoom;
-  cairo_set_line_width(cr, lw);
-  cairo_rectangle(cr, r.x, r.y, r.w, r.h);
+  draw_stipple_rect(canvas, cr, canvas->ctx.selection);
 
-  cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.9);
-  cairo_stroke(cr);
+  /* kpView::paintEventDrawSelectionResizeHandles(): eight cyan squares with a
+   * black outline, the grab points a handle drag moves. Only the finished
+   * selection has them - a rubber band in the making is not yet something you
+   * can resize, and KolourPaint draws them only once the border is "finished". */
+  KpRect handles[8];
+  if (!kp_selection_handles_drawn(canvas->ctx.selection, canvas->zoom, handles))
+    return;
 
-  const double dashes[] = { 3.0 / canvas->zoom, 3.0 / canvas->zoom };
-  cairo_set_dash(cr, dashes, 2, 0);
-  cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.9);
-  cairo_stroke(cr);
-  cairo_set_dash(cr, NULL, 0, 0);
+  cairo_save(cr);
+  cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
+  cairo_set_line_width(cr, 1.0 / canvas->zoom);
+  for (int i = 0; i < 8; i++) {
+    /* The same half-pixel offset as the border, so the black outline sits on the
+     * square's own outermost pixels instead of a pixel outside it. */
+    cairo_rectangle(cr, handles[i].x + 0.5 / canvas->zoom,
+                    handles[i].y + 0.5 / canvas->zoom,
+                    MAX(handles[i].w - 1, 1), MAX(handles[i].h - 1, 1));
+    cairo_set_source_rgb(cr, 0.0, 1.0, 1.0);   /* Qt::cyan */
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);   /* Qt::black */
+    cairo_stroke(cr);
+  }
+  cairo_restore(cr);
 }
 
 static gboolean
@@ -384,6 +473,22 @@ tool_context_ready(KpCanvas *canvas)
   return FALSE;
 }
 
+/* What letting go of the mouse button does, from image coordinates. Split out
+ * because the canvas sometimes has to end a drag that the mouse never
+ * finished - see on_cancelled. */
+static void
+end_drag(KpCanvas *canvas, int ix, int iy)
+{
+  KpTool *tool = canvas->tool;
+  if (!tool || !tool->dragging)
+    return;
+
+  if (tool->end)
+    tool->end(tool, &canvas->ctx, ix, iy);
+  tool->dragging = FALSE;
+  canvas->pointer_down = FALSE;
+}
+
 void
 kp_canvas_press(KpCanvas *canvas, double wx, double wy, guint button)
 {
@@ -401,6 +506,11 @@ kp_canvas_press(KpCanvas *canvas, double wx, double wy, guint button)
     return;
   }
 
+  /* A drag whose release went missing (see on_cancelled) must not bleed into
+   * this one: close it where the pointer last was, then start the new stroke. */
+  if (tool->dragging)
+    end_drag(canvas, tool->cur_x, tool->cur_y);
+
   canvas->pointer_down = TRUE;
   tool->dragging = TRUE;
   if (tool->begin)
@@ -417,10 +527,10 @@ kp_canvas_release(KpCanvas *canvas, double wx, double wy)
       ix = tool->cur_x;
       iy = tool->cur_y;
     }
-    if (tool->end)
-      tool->end(tool, &canvas->ctx, ix, iy);
-    tool->dragging = FALSE;
+    end_drag(canvas, ix, iy);
+    return;
   }
+
   canvas->pointer_down = FALSE;
 }
 
@@ -436,6 +546,12 @@ kp_canvas_motion(KpCanvas *canvas, double wx, double wy)
   if (canvas->tool && canvas->tool->dragging && canvas->tool->update &&
       tool_context_ready(canvas))
     canvas->tool->update(canvas->tool, &canvas->ctx, ix, iy);
+
+  /* KolourPaint's hover(): every move asks the tool what a press here would do
+   * and puts that on the pointer. While a drag is running the answer is the
+   * drag's own - a resize handle keeps its cursor for the whole drag. */
+  if (canvas->tool && !canvas->tool->dragging && canvas->tool->cursor)
+    set_cursor(canvas, canvas->tool->cursor(canvas->tool, &canvas->ctx, ix, iy));
 }
 
 static void
@@ -451,6 +567,21 @@ on_released(GtkGestureClick *press, gint n_press, double x, double y, gpointer u
 {
   (void) press; (void) n_press;
   kp_canvas_release(KP_CANVAS(user_data), x, y);
+}
+
+/* A second mouse button, a window manager stealing the grab, a touch that
+ * turns into a swipe: GTK cancels the sequence and never emits "released".
+ * The tool would then stay mid-drag for the rest of the session - the rubber
+ * band follows a bare cursor around the canvas, dragging the selection with
+ * it, and the next press starts a second stroke on top of the first. Ending
+ * the drag where the pointer was last seen is what letting go would have
+ * done. */
+static void
+on_cancelled(GtkGesture *gesture, GtkEventSequenceState state, gpointer user_data)
+{
+  (void) gesture; (void) state;
+  KpCanvas *canvas = KP_CANVAS(user_data);
+  kp_canvas_release(canvas, canvas->pointer_x, canvas->pointer_y);
 }
 
 static void
@@ -525,12 +656,16 @@ kp_canvas_class_init(KpCanvasClass *klass)
   signals[SIGNAL_SELECTION_CHANGED] =
     g_signal_new("selection-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
                  NULL, NULL, NULL, G_TYPE_NONE, 0);
+  signals[SIGNAL_PREVIEW_CHANGED] =
+    g_signal_new("preview-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
+                 NULL, NULL, NULL, G_TYPE_NONE, 0);
 }
 
 static void
 kp_canvas_init(KpCanvas *canvas)
 {
   canvas->zoom = 1.0;
+  canvas->ctx.zoom = 1.0;
   canvas->preview_kind = KP_PREVIEW_NONE;
   canvas->pointer_x = canvas->pointer_y = -1.0;
 
@@ -560,6 +695,7 @@ kp_canvas_init(KpCanvas *canvas)
   gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(canvas->press_gesture), 0);
   g_signal_connect(canvas->press_gesture, "pressed", G_CALLBACK(on_pressed), canvas);
   g_signal_connect(canvas->press_gesture, "released", G_CALLBACK(on_released), canvas);
+  g_signal_connect(canvas->press_gesture, "cancel", G_CALLBACK(on_cancelled), canvas);
 
   canvas->motion_controller = gtk_event_controller_motion_new();
   g_signal_connect(canvas->motion_controller, "motion", G_CALLBACK(on_motion), canvas);
@@ -619,14 +755,24 @@ kp_canvas_set_tool(KpCanvas *canvas, KpTool *tool)
 {
   g_return_if_fail(KP_IS_CANVAS(canvas));
 
-  /* Work in progress does not survive a tool change: half a polygon left on
-   * the canvas would be drawn by the next tool's preview. */
-  if (canvas->tool && canvas->tool != tool && canvas->tool->cancel)
-    canvas->tool->cancel(canvas->tool, &canvas->ctx);
+  if (canvas->tool && canvas->tool != tool) {
+    /* Work in progress does not survive a tool change: half a polygon left on
+     * the canvas would be drawn by the next tool's preview. */
+    if (canvas->tool->cancel)
+      canvas->tool->cancel(canvas->tool, &canvas->ctx);
+
+    /* Neither does a drag whose release we never saw. Ending it is not on
+     * offer here - ending a polygon drag adds a vertex - but leaving it running
+     * is worse: the rubber band would follow a bare cursor under the new tool.
+     * Drop the band and the mid-drag flag; the tool's own cancel above is what
+     * throws away whatever it was building. */
+    canvas->tool->dragging = FALSE;
+    kp_canvas_set_preview(canvas, KP_PREVIEW_NONE, kp_rect_empty(), FALSE);
+  }
 
   canvas->tool = tool;
   if (tool)
-    gtk_widget_set_cursor_from_name(GTK_WIDGET(canvas), tool->cursor_name);
+    set_cursor(canvas, tool->cursor_name);
 }
 
 KpTool *kp_canvas_get_tool(KpCanvas *canvas) { return canvas->tool; }
@@ -642,6 +788,7 @@ kp_canvas_set_zoom(KpCanvas *canvas, double zoom)
 {
   g_return_if_fail(KP_IS_CANVAS(canvas));
   canvas->zoom = CLAMP(zoom, 0.01, 200.0);   /* 1% .. 20000%, kpView's limits */
+  canvas->ctx.zoom = canvas->zoom;           /* the handles are sized in screen px */
 
   if (canvas->image) {
     gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(canvas),
@@ -864,10 +1011,31 @@ kp_canvas_merge_floating(KpCanvas *canvas, const char *name)
 void
 kp_canvas_set_preview(KpCanvas *canvas, KpPreviewKind kind, KpRect rect, gboolean fill)
 {
+  gboolean changed = canvas->preview_kind != kind || canvas->preview_fill != fill ||
+                     canvas->preview_rect.x != rect.x || canvas->preview_rect.y != rect.y ||
+                     canvas->preview_rect.w != rect.w || canvas->preview_rect.h != rect.h;
+
   canvas->preview_kind = kind;
   canvas->preview_rect = rect;
   canvas->preview_fill = fill;
   gtk_widget_queue_draw(GTK_WIDGET(canvas));
+
+  if (changed)
+    g_signal_emit(canvas, signals[SIGNAL_PREVIEW_CHANGED], 0);
+}
+
+/* The rubber band currently being dragged. The select tool's band is what the
+ * next mouse-up will select, so the status bar reads it to say how big that
+ * selection is while it is still in the making. */
+void
+kp_canvas_get_preview(KpCanvas *canvas, KpPreviewKind *kind, KpRect *rect)
+{
+  g_return_if_fail(KP_IS_CANVAS(canvas));
+
+  if (kind)
+    *kind = canvas->preview_kind;
+  if (rect)
+    *rect = canvas->preview_kind == KP_PREVIEW_NONE ? kp_rect_empty() : canvas->preview_rect;
 }
 
 void

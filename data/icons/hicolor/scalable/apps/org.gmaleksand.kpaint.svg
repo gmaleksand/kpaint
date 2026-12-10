@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+<!-- SPDX-License-Identifier: GPL-3.0-or-later
+     Application icon: paper + brush on an Adwaita-blue tile, resolved from the
+     Icon= key in data/org.gmaleksand.kpaint.desktop.
+
+     The <svg> element comes first on purpose: gdk-pixbuf hands its 256-byte
+     sniff buffer to the librsvg loader, and if that buffer holds nothing but
+     comments the loader answers "not an SVG file" and the icon is simply never
+     drawn - in the app grid as well as in the window. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a90e2"/>
+      <stop offset="1" stop-color="#1c5ea8"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e8e6e3"/>
+    </linearGradient>
+    <linearGradient id="wood" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#8b5a2b"/>
+      <stop offset="1" stop-color="#b3733d"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="4" y="4" width="120" height="120" rx="26" fill="url(#tile)"/>
+  <rect x="4.5" y="4.5" width="119" height="119" rx="25.5" fill="none"
+        stroke="#ffffff" stroke-opacity="0.25"/>
+
+  <!-- paper, with a hard drop shadow so it lifts off the tile -->
+  <rect x="21" y="27" width="66" height="58" rx="5" fill="#123f73" fill-opacity="0.45"/>
+  <rect x="19" y="23" width="66" height="58" rx="5" fill="url(#paper)"/>
+  <rect x="19.5" y="23.5" width="65" height="57" rx="4.5" fill="none" stroke="#b8b4b0"/>
+
+  <!-- what is already on the paper -->
+  <rect x="27" y="31" width="22" height="16" rx="2" fill="none" stroke="#3584e4" stroke-width="3"/>
+  <circle cx="66" cy="41" r="10" fill="#2ec27e"/>
+  <path d="M26 66c7-12 13 6 21-4s16 10 27 10" fill="none" stroke="#e01b24"
+        stroke-width="4" stroke-linecap="round"/>
+
+  <!-- brush: local +x runs from the handle end to the tip, tip lands on the stroke -->
+  <g transform="translate(107,103) rotate(-135)">
+    <rect x="0" y="-4" width="25" height="8" rx="3.5" fill="url(#wood)"/>
+    <rect x="24" y="-5" width="7" height="10" rx="1.5" fill="#c0c5cb"/>
+    <path d="M30-5h4l6 5-6 5h-4z" fill="#3d3846"/>
+    <circle cx="43" cy="0" r="4.5" fill="#e01b24"/>
+  </g>
+
+  <!-- palette -->
+  <circle cx="27" cy="97" r="6.5" fill="#e01b24"/>
+  <circle cx="45" cy="97" r="6.5" fill="#f5c211"/>
+  <circle cx="63" cy="97" r="6.5" fill="#2ec27e"/>
+  <circle cx="81" cy="97" r="6.5" fill="#9141ac"/>
+</svg>
