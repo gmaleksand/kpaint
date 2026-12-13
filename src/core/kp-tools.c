@@ -1104,6 +1104,171 @@ poly_key(KpTool *t, KpToolContext *ctx, KpKey key, const char *utf8)
   }
 }
 
+/* ---------------------------------------------------------------- curve
+ *
+ * kpToolCurve on kpToolPolygonalBase: drag out the start and end points,
+ * then drag the first control point, then the second - the fourth point
+ * landing finishes the curve by itself - or click the other mouse
+ * button (or press Return) to finish early with a line or a
+ * single-control-point curve. Points keep the base class's order
+ * [start, end, control1, control2], stored in the polygon's state
+ * struct. Only the initial line is angle-clamped under Shift/Ctrl;
+ * control drags are not (drawingALine() is false for them). The state
+ * struct, its preview arrays and its teardown are the polygon's. */
+static void
+curve_preview(KpTool *t, KpToolContext *ctx)
+{
+  KpPolygon *poly = t->stroke;
+  if (!poly || !ctx->preview)
+    return;
+
+  g_array_set_size(poly->shown, 0);
+  g_array_append_vals(poly->shown, poly->pts->data, poly->pts->len);
+  KpPoint cursor = { t->cur_x, t->cur_y };
+  g_array_append_val(poly->shown, cursor);
+
+  int minx = t->cur_x, miny = t->cur_y, maxx = t->cur_x, maxy = t->cur_y;
+  for (guint i = 0; i < poly->pts->len; i++) {
+    KpPoint p = g_array_index(poly->pts, KpPoint, i);
+    minx = MIN(minx, p.x); miny = MIN(miny, p.y);
+    maxx = MAX(maxx, p.x); maxy = MAX(maxy, p.y);
+  }
+
+  ctx->preview_poly = (const KpPoint *) poly->shown->data;
+  ctx->n_preview_poly = (int) poly->shown->len;
+  ctx->preview(ctx, KP_PREVIEW_CURVE,
+               (KpRect){ minx, miny, maxx - minx + 1, maxy - miny + 1 }, FALSE);
+}
+
+static void
+curve_commit(KpTool *t, KpToolContext *ctx)
+{
+  KpPolygon *poly = t->stroke;
+  if (!poly || poly->pts->len < 2) {
+    polygon_clear(t, ctx);
+    return;
+  }
+
+  int thick = MAX(1, ctx->brush_width);
+  int minx = INT_MAX, miny = INT_MAX, maxx = INT_MIN, maxy = INT_MIN;
+  for (guint i = 0; i < poly->pts->len; i++) {
+    KpPoint p = g_array_index(poly->pts, KpPoint, i);
+    minx = MIN(minx, p.x); miny = MIN(miny, p.y);
+    maxx = MAX(maxx, p.x); maxy = MAX(maxy, p.y);
+  }
+
+  /* A cubic bezier stays inside its points' bounding box, so the stroke
+   * margin is all the dirty rect needs. */
+  KpRect rect = { minx - thick, miny - thick,
+                  (maxx - minx) + 2 * thick + 1, (maxy - miny) + 2 * thick + 1 };
+  rect = kp_rect_intersect(rect, (KpRect){ 0, 0, kp_image_width(ctx->image),
+                                           kp_image_height(ctx->image) });
+  if (!kp_rect_valid(rect)) {
+    polygon_clear(t, ctx);
+    return;
+  }
+
+  KpColor color = (t->button == 3) ? ctx->secondary : ctx->primary;
+  KpImage *before = kp_image_copy(ctx->image);
+  kp_image_draw_curve(ctx->image, (const KpPoint *) poly->pts->data,
+                      (int) poly->pts->len, color, thick);
+  snapshot_commit(before, ctx->image, rect, ctx, "Curve");
+
+  polygon_clear(t, ctx);
+}
+
+static void
+curve_begin(KpTool *t, KpToolContext *ctx, int x, int y, guint button)
+{
+  if (t->stroke && button != t->button) {
+    curve_commit(t, ctx);          /* other button finishes, as polygons do */
+    return;
+  }
+
+  t->cur_x = x;
+  t->cur_y = y;
+
+  if (!t->stroke) {
+    KpPolygon *poly = g_new0(KpPolygon, 1);
+    poly->pts = g_array_new(FALSE, FALSE, sizeof(KpPoint));
+    poly->shown = g_array_new(FALSE, FALSE, sizeof(KpPoint));
+    t->stroke = poly;
+    t->dragging = TRUE;
+    t->button = button;
+    KpPoint first = { x, y };
+    g_array_append_val(poly->pts, first);
+  }
+
+  curve_preview(t, ctx);
+}
+
+static void
+curve_update(KpTool *t, KpToolContext *ctx, int x, int y)
+{
+  KpPolygon *poly = t->stroke;
+  if (poly && poly->pts->len == 1) {
+    KpPoint start = g_array_index(poly->pts, KpPoint, 0);
+    KpPoint p = clamp_segment_point(ctx, start.x, start.y, x, y);
+    t->cur_x = p.x; t->cur_y = p.y;
+  } else {
+    t->cur_x = x; t->cur_y = y;
+  }
+  curve_preview(t, ctx);
+}
+
+static void
+curve_end(KpTool *t, KpToolContext *ctx, int x, int y)
+{
+  KpPolygon *poly = t->stroke;
+  if (!poly)
+    return;
+
+  if (poly->pts->len == 1) {
+    /* Release of the initial drag fixes the end point (angle-clamped from
+     * the start), even when it is a click on the start itself. */
+    KpPoint start = g_array_index(poly->pts, KpPoint, 0);
+    KpPoint p = clamp_segment_point(ctx, start.x, start.y, x, y);
+    t->cur_x = p.x; t->cur_y = p.y;
+    g_array_append_val(poly->pts, p);
+    curve_preview(t, ctx);
+    return;
+  }
+
+  KpPoint p = { x, y };
+  t->cur_x = p.x; t->cur_y = p.y;
+  g_array_append_val(poly->pts, p);
+
+  if (poly->pts->len >= 4)
+    curve_commit(t, ctx);          /* both control points are in: done */
+  else
+    curve_preview(t, ctx);
+}
+
+static gboolean
+curve_key(KpTool *t, KpToolContext *ctx, KpKey key, const char *utf8)
+{
+  (void) utf8;
+  KpPolygon *poly = t->stroke;
+  if (!poly)
+    return FALSE;
+
+  switch (key) {
+    case KP_KEY_CONFIRM:
+      curve_commit(t, ctx);
+      return TRUE;
+    case KP_KEY_CANCEL:
+      polygon_clear(t, ctx);
+      return TRUE;
+    case KP_KEY_UNDO_POINT:
+      if (poly->pts->len > 1)
+        g_array_set_size(poly->pts, poly->pts->len - 1);
+      curve_preview(t, ctx);
+      return TRUE;
+    default:
+      return FALSE;
+  }
+}
+
 /* ---------------------------------------------------------------- text */
 
 /* KolourPaint's tools/selection/text: a click or drag makes a box, the box is
@@ -1321,6 +1486,7 @@ static KpTool tool_select = {
   .begin = select_begin, .update = select_update, .end = select_end,
   .key = select_key, .cursor = select_cursor,
 };
+static KpTool tool_curve  = KP_TOOL_KBD("curve",   "Curve",    "kp-tool-curve-symbolic",  "crosshair", "k", FALSE, curve_begin,  curve_update,  curve_end,  curve_key, polygon_clear);
 static KpTool tool_polygon= KP_TOOL_KBD("polygon", "Polygon",  "kp-tool-polygon-symbolic","crosshair", "y", FALSE, poly_begin,   poly_update,   poly_end,   poly_key, polygon_clear);
 static KpTool tool_text   = KP_TOOL_KBD("text",    "Text",       "kp-tool-text-symbolic",   "x-text",    "t", FALSE, text_begin,   text_update,   text_end,   text_key, text_commit);
 
@@ -1335,6 +1501,7 @@ kp_tools(void)
     tools = g_list_append(tools, &tool_line);
     tools = g_list_append(tools, &tool_rect);
     tools = g_list_append(tools, &tool_ellipse);
+    tools = g_list_append(tools, &tool_curve);
     tools = g_list_append(tools, &tool_polygon);
     tools = g_list_append(tools, &tool_fill);
     tools = g_list_append(tools, &tool_picker);

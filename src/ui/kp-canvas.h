@@ -100,6 +100,10 @@ void         kp_canvas_commit_text (KpCanvas *canvas);
  *   "color-picked"                  - the picker overwrote the primary or
  *                                     secondary color in the context (not an
  *                                     edit); read them back and show them
+ *   "selection-context-menu" (gdouble x, gdouble y) - right button pressed
+ *                                     inside the selection under the
+ *                                     Selection tool, in widget coordinates;
+ *                                     show the selection menu there
  */
 
 #endif /* KP_CANVAS_H */

@@ -24,6 +24,7 @@ typedef enum {
   KP_PREVIEW_ELLIPSE,
   KP_PREVIEW_LINE,
   KP_PREVIEW_POLYGON,
+  KP_PREVIEW_CURVE,
   KP_PREVIEW_SELECTION,
 } KpPreviewKind;
 
@@ -80,9 +81,11 @@ struct _KpToolContext {
    * position was sitting on. NULL when the selection is just a rectangle. */
   KpImage  *floating;
 
-  /* The polygon tool's rubber band: the vertices so far plus the cursor, in
-   * image coordinates. Owned by the tool, only valid while the preview kind is
-   * KP_PREVIEW_POLYGON. */
+  /* The polygon and curve tools' rubber bands: the points fixed so far
+   * plus the cursor, in image coordinates. Owned by the tool, only valid
+   * while the preview kind is KP_PREVIEW_POLYGON or KP_PREVIEW_CURVE
+   * (for a curve the points keep kpToolPolygonalBase's order: start,
+   * end, control points). */
   const KpPoint *preview_poly;
   int            n_preview_poly;
 

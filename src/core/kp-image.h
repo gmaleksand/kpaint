@@ -56,6 +56,18 @@ KpImage        *kp_image_scaled(const KpImage *img, int w, int h, gboolean smoot
 KpImage        *kp_image_extended(const KpImage *img, int w, int h);
 void            kp_image_flip(KpImage *img, gboolean horizontal);
 KpImage        *kp_image_rotated(const KpImage *img, int degrees);  /* 90/180/270 CW */
+/* kpPixmapFX::rotate() for any angle, clockwise positive: the source
+ * rotated about its centre into its bounding box (transparent corners),
+ * nearest-neighbour like the skew. Multiples of 90 degrees delegate to
+ * kp_image_rotated(), so quarter turns stay pixel-exact. */
+KpImage        *kp_image_rotated_angle(const KpImage *img, double degrees);
+/* kpPixmapFX::skew(): a shear by hangle/vangle degrees, (x,y) ->
+ * (x + y*tan(hangle), y + x*tan(vangle)), re-origined so nothing is
+ * clipped; the result is the parallelogram's bounding box with
+ * transparent corners. Nearest-neighbour, like the hard scale. The
+ * skew dialog negates its angles before calling this, as KolourPaint's
+ * does for kpPixmapFX. */
+KpImage        *kp_image_skewed(const KpImage *img, double hangle, double vangle);
 
 /* The selection/clipboard primitive: a rectangle of an image as an image of
  * its own. Out-of-bounds edges are clipped; an empty rectangle gives NULL. */
@@ -72,6 +84,13 @@ void            kp_image_draw_ellipse(KpImage *img, KpRect r, KpColor c,
  * line, which is what a polygon with no third vertex degenerates to. */
 void            kp_image_draw_polygon(KpImage *img, const KpPoint *pts, int n,
                                       KpColor c, gboolean fill, int thickness);
+/* kpToolCurve's output, in kpToolPolygonalBase's point order: pts[0] is
+ * the start, pts[1] the end, pts[2] the first control point and pts[3]
+ * the second. Two points draw the straight line between them (the
+ * controls are the endpoints), three draw a cubic with both controls at
+ * pts[2] - DrawCurveShape in kpToolCurve.cpp, exactly. */
+void            kp_image_draw_curve(KpImage *img, const KpPoint *pts, int n,
+                                    KpColor c, int thickness);
 
 /* kpFloodFill equivalent: scanline fill honouring the similarity threshold.
  * Returns the number of pixels changed and, in out_dirty, the bounding box of

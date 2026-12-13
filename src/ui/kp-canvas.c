@@ -3,7 +3,8 @@
 #include <math.h>
 
 enum { SIGNAL_CURSOR_MOVED, SIGNAL_MODIFIED, SIGNAL_SELECTION_CHANGED,
-       SIGNAL_PREVIEW_CHANGED, SIGNAL_COLOR_PICKED, N_SIGNALS };
+       SIGNAL_PREVIEW_CHANGED, SIGNAL_COLOR_PICKED,
+       SIGNAL_SELECTION_CONTEXT_MENU, N_SIGNALS };
 static guint signals[N_SIGNALS];
 
 struct _KpCanvas {
@@ -39,8 +40,13 @@ struct _KpCanvas {
   char          *float_name;
 
   GtkGesture          *press_gesture;   /* GtkGestureClick */
+  GtkGesture          *touch_gesture;   /* GtkGestureDrag, touch-only */
   GtkEventController  *motion_controller;
   GtkEventController  *scroll_controller;
+
+  /* a touch drag is in progress, fed by the drag gesture: the click
+   * gesture's release for the same contact must not also end the stroke */
+  gboolean             touch_dragging;
 };
 
 G_DEFINE_TYPE(KpCanvas, kp_canvas, GTK_TYPE_DRAWING_AREA)
@@ -191,6 +197,27 @@ draw_preview(cairo_t *cr, KpCanvas *canvas)
         cairo_fill_preserve(cr);
       }
     }
+    cairo_stroke(cr);
+    break;
+  }
+  case KP_PREVIEW_CURVE: {
+    /* The same point mapping as kp_image_draw_curve(): start, end, then
+     * the control points - shown points are the fixed ones plus cursor. */
+    const KpPoint *pts = canvas->ctx.preview_poly;
+    int n = canvas->ctx.n_preview_poly;
+    if (n < 2)
+      break;
+    KpPoint p, q;
+    if (n == 2) {
+      p = pts[0]; q = pts[1];
+    } else if (n == 3) {
+      p = q = pts[2];
+    } else {
+      p = pts[2]; q = pts[3];
+    }
+    cairo_move_to(cr, pts[0].x + 0.5, pts[0].y + 0.5);
+    cairo_curve_to(cr, p.x + 0.5, p.y + 0.5, q.x + 0.5, q.y + 0.5,
+                   pts[1].x + 0.5, pts[1].y + 0.5);
     cairo_stroke(cr);
     break;
   }
@@ -541,6 +568,20 @@ kp_canvas_press(KpCanvas *canvas, double wx, double wy, guint button)
   if (!tool || !tool_context_ready(canvas))
     return;
 
+  /* KolourPaint's selection tool pops its right-button menu at the end of
+   * a right-button draw (kpAbstractSelectionTool::popupRMBMenu). GTK
+   * menus pop on the press, and only inside the selection here, so a
+   * right-drag elsewhere - a new band, the polygon tool's finishing
+   * click, a secondary-color shape - keeps doing what it did. The
+   * window owns the menu; the canvas only says where it was asked. */
+  if (button == 3 && g_strcmp0(tool->id, "select") == 0 && canvas->ctx.has_selection) {
+    KpRect s = canvas->ctx.selection;
+    if (ix >= s.x && iy >= s.y && ix < s.x + s.w && iy < s.y + s.h) {
+      g_signal_emit(canvas, signals[SIGNAL_SELECTION_CONTEXT_MENU], 0, wx, wy);
+      return;
+    }
+  }
+
   if (tool->is_point_tool) {
     if (tool->clicked)
       tool->clicked(tool, &canvas->ctx, ix, iy, button);
@@ -625,11 +666,79 @@ on_pressed(GtkGestureClick *press, gint n_press, double x, double y, gpointer us
                   gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(press)));
 }
 
+/* Finger contact, as opposed to mouse or stylus: touch motion arrives
+ * through drag gestures, not the motion controller, which is why touch
+ * strokes used to land as one straight line from press to release. */
+static gboolean
+current_event_is_touch(GtkEventController *controller)
+{
+  GdkEvent *event = gtk_event_controller_get_current_event(controller);
+  GdkDevice *device = event ? gdk_event_get_device(event) : NULL;
+  return device && gdk_device_get_source(device) == GDK_SOURCE_TOUCHSCREEN;
+}
+
+static void
+on_touch_drag_begin(GtkGestureDrag *drag, double x, double y, gpointer user_data)
+{
+  KpCanvas *canvas = KP_CANVAS(user_data);
+  sync_modifiers(canvas, GTK_EVENT_CONTROLLER(drag));
+  canvas->touch_dragging = TRUE;
+
+  /* The click gesture already pressed on contact, which starts the
+   * stroke at the contact point; only press here when it did not (or
+   * was denied the sequence), so a touch never starts two strokes. */
+  if (!canvas->pointer_down && canvas->tool && !canvas->tool->is_point_tool) {
+    double sx = x, sy = y;
+    gtk_gesture_drag_get_start_point(drag, &sx, &sy);
+    kp_canvas_press(canvas, sx, sy, 1);
+  }
+
+  canvas->pointer_x = x;
+  canvas->pointer_y = y;
+  kp_canvas_motion(canvas, x, y);
+}
+
+static void
+on_touch_drag_update(GtkGestureDrag *drag, double offset_x, double offset_y, gpointer user_data)
+{
+  KpCanvas *canvas = KP_CANVAS(user_data);
+  double sx, sy;
+  if (!gtk_gesture_drag_get_start_point(drag, &sx, &sy))
+    return;
+
+  canvas->pointer_x = sx + offset_x;
+  canvas->pointer_y = sy + offset_y;
+  kp_canvas_motion(canvas, canvas->pointer_x, canvas->pointer_y);
+}
+
+static void
+on_touch_drag_end(GtkGestureDrag *drag, double x, double y, gpointer user_data)
+{
+  (void) x; (void) y;
+  KpCanvas *canvas = KP_CANVAS(user_data);
+  canvas->touch_dragging = FALSE;
+
+  double sx, sy, ox = 0.0, oy = 0.0;
+  if (gtk_gesture_drag_get_start_point(drag, &sx, &sy) &&
+      gtk_gesture_drag_get_offset(drag, &ox, &oy))
+    kp_canvas_release(canvas, sx + ox, sy + oy);
+  else
+    kp_canvas_release(canvas, canvas->pointer_x, canvas->pointer_y);
+}
+
 static void
 on_released(GtkGestureClick *press, gint n_press, double x, double y, gpointer user_data)
 {
-  (void) press; (void) n_press;
-  kp_canvas_release(KP_CANVAS(user_data), x, y);
+  (void) n_press;
+  KpCanvas *canvas = KP_CANVAS(user_data);
+
+  /* While a touch drag is feeding the stroke, the drag gesture ends it;
+   * this release belongs to the same contact. A tap never starts a
+   * drag, so it still lands here and ends normally. */
+  if (current_event_is_touch(GTK_EVENT_CONTROLLER(press)) && canvas->touch_dragging)
+    return;
+
+  kp_canvas_release(canvas, x, y);
 }
 
 /* A second mouse button, a window manager stealing the grab, a touch that
@@ -644,17 +753,23 @@ on_cancelled(GtkGesture *gesture, GtkEventSequenceState state, gpointer user_dat
 {
   (void) gesture; (void) state;
   KpCanvas *canvas = KP_CANVAS(user_data);
+  canvas->touch_dragging = FALSE;
   kp_canvas_release(canvas, canvas->pointer_x, canvas->pointer_y);
 }
 
 static void
 on_motion(GtkEventControllerMotion *motion, double x, double y, gpointer user_data)
 {
-  (void) motion;
   KpCanvas *canvas = KP_CANVAS(user_data);
 
   canvas->pointer_x = x;
   canvas->pointer_y = y;
+
+  /* Touch motion is fed by the drag gesture instead (and would only
+   * duplicate it here); mouse and stylus motion land here as before. */
+  if (current_event_is_touch(GTK_EVENT_CONTROLLER(motion)))
+    return;
+
   sync_modifiers(canvas, GTK_EVENT_CONTROLLER(motion));
   kp_canvas_motion(canvas, x, y);
 }
@@ -698,6 +813,16 @@ kp_canvas_dispose(GObject *object)
     g_clear_pointer(&canvas->ctx.text, kp_text_box_free);
   }
 
+  /* The selection context menu is parented to the canvas but not part
+   * of its widget tree proper, so the base dispose would otherwise
+   * finalize the canvas with it still attached. */
+  for (GtkWidget *child = gtk_widget_get_first_child(GTK_WIDGET(canvas)); child; ) {
+    GtkWidget *next = gtk_widget_get_next_sibling(child);
+    if (GTK_IS_POPOVER_MENU(child))
+      gtk_widget_unparent(child);
+    child = next;
+  }
+
   g_clear_pointer(&canvas->ctx.text_family, g_free);
   g_clear_pointer(&canvas->ctx.floating, kp_image_free);
   g_clear_pointer(&canvas->float_name, g_free);
@@ -726,6 +851,9 @@ kp_canvas_class_init(KpCanvasClass *klass)
   signals[SIGNAL_COLOR_PICKED] =
     g_signal_new("color-picked", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
                  NULL, NULL, NULL, G_TYPE_NONE, 0);
+  signals[SIGNAL_SELECTION_CONTEXT_MENU] =
+    g_signal_new("selection-context-menu", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
+                 NULL, NULL, NULL, G_TYPE_NONE, 2, G_TYPE_DOUBLE, G_TYPE_DOUBLE);
 }
 
 static void
@@ -764,6 +892,18 @@ kp_canvas_init(KpCanvas *canvas)
   g_signal_connect(canvas->press_gesture, "pressed", G_CALLBACK(on_pressed), canvas);
   g_signal_connect(canvas->press_gesture, "released", G_CALLBACK(on_released), canvas);
   g_signal_connect(canvas->press_gesture, "cancel", G_CALLBACK(on_cancelled), canvas);
+
+  /* Touch drags arrive here, not through the motion controller. The
+   * gesture is touch-only, so mouse and stylus sequences are never
+   * claimed by it and keep the click/motion path above. */
+  canvas->touch_gesture = gtk_gesture_drag_new();
+  if (g_object_class_find_property(G_OBJECT_GET_CLASS(canvas->touch_gesture), "touch-only"))
+    g_object_set(canvas->touch_gesture, "touch-only", TRUE, NULL);
+  gtk_widget_add_controller(GTK_WIDGET(canvas), GTK_EVENT_CONTROLLER(canvas->touch_gesture));
+  g_signal_connect(canvas->touch_gesture, "drag-begin", G_CALLBACK(on_touch_drag_begin), canvas);
+  g_signal_connect(canvas->touch_gesture, "drag-update", G_CALLBACK(on_touch_drag_update), canvas);
+  g_signal_connect(canvas->touch_gesture, "drag-end", G_CALLBACK(on_touch_drag_end), canvas);
+  g_signal_connect(canvas->touch_gesture, "cancel", G_CALLBACK(on_cancelled), canvas);
 
   canvas->motion_controller = gtk_event_controller_motion_new();
   g_signal_connect(canvas->motion_controller, "motion", G_CALLBACK(on_motion), canvas);

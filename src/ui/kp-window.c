@@ -12,6 +12,7 @@
 #include "kp-tool.h"
 #include "kp-command.h"
 #include "kp-effects.h"
+#include <math.h>
 #include <pango/pangocairo.h>
 
 #ifndef _
@@ -414,8 +415,10 @@ kp_window_set_accels(GtkApplication *app)
     { "win.auto-crop",        { "<primary>u", NULL, NULL } },
     { "win.resize",           { "<primary>e", NULL, NULL } },
     { "win.flip::v",          { "<primary>f", NULL, NULL } },
-    { "win.rotate::90",       { "<primary><shift>Right", NULL, NULL } },
-    { "win.rotate::270",      { "<primary><shift>Left", NULL, NULL } },
+    { "win.rotate-90",        { "<primary><shift>Right", NULL, NULL } },
+    { "win.rotate-270",       { "<primary><shift>Left", NULL, NULL } },
+    { "win.rotate-dialog",    { "<primary>r", NULL, NULL } },
+    { "win.skew",             { "<primary>k", NULL, NULL } },
     { "win.invert",           { "<primary>i", NULL, NULL } },
     { "win.clear",            { "<primary><shift>n", NULL, NULL } },
     { "win.more-effects",     { "<primary>m", NULL, NULL } },
@@ -776,6 +779,52 @@ on_selection_changed(KpCanvas *canvas, gpointer user_data)
   update_status(self);
 }
 
+/* The selection tool's right-button menu (KolourPaint's
+ * selectionToolRMBMenu): the transforms and clipboard acts that apply
+ * to the selection, bound to the same win.* actions as the menus, so
+ * they act on the selection exactly as the menu-bar entries now do. */
+static void
+on_selection_context_menu(KpCanvas *canvas, double x, double y, gpointer user_data)
+{
+  (void) user_data;
+
+  GMenu *menu = g_menu_new();
+  g_menu_append(menu, _("Cut"),                 "win.cut");
+  g_menu_append(menu, _("Copy"),                "win.copy");
+  g_menu_append(menu, _("Delete Selection"),    "win.delete-selection");
+  g_menu_append(menu, _("Deselect"),            "win.deselect");
+  g_menu_append(menu, _("Crop To Selection"),   "win.crop");
+  g_menu_append(menu, _("Flip Horizontally"),   "win.flip::h");
+  g_menu_append(menu, _("Flip Vertically"),     "win.flip::v");
+  g_menu_append(menu, _("Rotate 90°"),          "win.rotate-90");
+  g_menu_append(menu, _("Rotate 180°"),         "win.rotate-180");
+  g_menu_append(menu, _("Rotate 270°"),         "win.rotate-270");
+  g_menu_append(menu, _("Rotate…"),             "win.rotate-dialog");
+  g_menu_append(menu, _("Skew…"),               "win.skew");
+  g_menu_append(menu, _("Invert Colors"),       "win.invert");
+
+  /* One menu at a time: a popdown leaves the popover parented to the
+   * canvas, so the previous one is unparented (which drops the parent's
+   * reference and finalizes it) before the new one is made. */
+  for (GtkWidget *child = gtk_widget_get_first_child(GTK_WIDGET(canvas)); child; ) {
+    GtkWidget *next = gtk_widget_get_next_sibling(child);
+    if (GTK_IS_POPOVER_MENU(child)) {
+      gtk_popover_popdown(GTK_POPOVER(child));
+      gtk_widget_unparent(child);
+    }
+    child = next;
+  }
+
+  GtkWidget *pop = gtk_popover_menu_new_from_model(G_MENU_MODEL(menu));
+  g_object_unref(menu);
+  /* set_parent takes the floating reference; the canvas owns the popover
+   * from here, so there is nothing of ours left to unref. */
+  gtk_widget_set_parent(pop, GTK_WIDGET(canvas));
+  GdkRectangle point = { (int) x, (int) y, 1, 1 };
+  gtk_popover_set_pointing_to(GTK_POPOVER(pop), &point);
+  gtk_popover_popup(GTK_POPOVER(pop));
+}
+
 static void
 action_select_all(GSimpleAction *action, GVariant *param, gpointer user_data)
 {
@@ -1112,6 +1161,89 @@ action_crop(GSimpleAction *action, GVariant *param, gpointer user_data)
                       _("Crop To Selection"));
 }
 
+/* ----------------------------------------------------- selection transforms
+ *
+ * KolourPaint's transform commands (kpTransformFlip/Rotate/SkewCommand)
+ * act on the selection's own pixmap when there is a selection - the
+ * pixels are lifted out of the image, transformed, and held above the
+ * canvas at the new rectangle (about the old centre, Times2 arithmetic
+ * theirs), so the image around the selection is never touched: the
+ * transformed pixmap's transparent corners show it, landing composites
+ * over it, and dragging the selection away leaves it standing. The
+ * earlier version here baked the result into the image over the union
+ * of old and new rects, which deleted the old rect's area outright and
+ * baked the surrounding pixels inside the new rect into the selection.
+ *
+ * Undo follows the floating-selection shape that already exists for a
+ * move: transforming a border-only selection punches the hole as one
+ * region command, landing (deselect/settle) is the merge command, and
+ * the window's history_step settles a floating selection before it will
+ * undo, so reverting takes those steps in order. Transforming an
+ * already-floating selection replaces its pixmap, like a resize-handle
+ * drag does, and records nothing until it lands. */
+static KpRect
+centred_on_rect(KpRect around, int w, int h)
+{
+  return (KpRect){ (2 * around.x + around.w - w) / 2,
+                   (2 * around.y + around.h - h) / 2, w, h };
+}
+
+/* The selection's pixmap: the floating pixels when there are any, else
+ * the rect's pixels lifted out of the image. *centre_rect is the rect
+ * the new one is centred on; *was_floating says the hole is already in
+ * the image and recorded. */
+static gboolean
+selection_pixmap(KpWindow *self, KpImage **out, KpRect *centre_rect, gboolean *was_floating)
+{
+  kp_canvas_commit_text(self->canvas);   /* text is pixels held above, too */
+
+  KpImage *floating = kp_canvas_peek_floating(self->canvas);
+  if (floating) {
+    *out = kp_image_copy(floating);
+    *centre_rect = kp_canvas_get_selection(self->canvas);
+    *was_floating = TRUE;
+    return TRUE;
+  }
+
+  KpRect r = clipped_selection(self);
+  if (!kp_rect_valid(r))
+    return FALSE;
+  *out = kp_image_extract(kp_document_image(self->doc), r);
+  *centre_rect = r;
+  *was_floating = FALSE;
+  return TRUE;
+}
+
+static void
+apply_selection_transform(KpWindow *self, const char *name, KpImage *transformed,
+                          KpRect new_rect, gboolean was_floating, KpRect old_rect)
+{
+  if (!transformed)
+    return;
+
+  if (was_floating) {
+    kp_image_free(kp_canvas_take_floating(self->canvas));   /* replaced below */
+    kp_document_set_modified(self->doc, TRUE);
+  } else {
+    KpImage *img = kp_document_image(self->doc);
+    guint32 *before = kp_image_region_get(img, old_rect);
+    kp_image_fill_rect(img, old_rect, KP_COLOR_TRANSPARENT);   /* the hole */
+    guint32 *after = kp_image_region_get(img, old_rect);
+    push_history(self, kp_command_region_new(name, old_rect, before, after));
+    g_free(before);
+    g_free(after);
+  }
+
+  /* Selection first: setting it merges any floating pixels, and by now
+   * there are none. Then the transformed pixmap floats at the new rect. */
+  kp_canvas_set_selection(self->canvas, new_rect);
+  kp_canvas_set_floating(self->canvas, transformed, name);   /* canvas owns it */
+
+  gtk_widget_queue_draw(GTK_WIDGET(self->canvas));
+  update_status(self);
+  update_title(self);
+}
+
 static void
 action_flip(GSimpleAction *action, GVariant *param, gpointer user_data)
 {
@@ -1119,8 +1251,21 @@ action_flip(GSimpleAction *action, GVariant *param, gpointer user_data)
   (void) action;
 
   gboolean horizontal = g_strcmp0(g_variant_get_string(param, NULL), "v") != 0;
-  KpImage *img = kp_document_image(self->doc);
 
+  KpImage *sel = NULL;
+  KpRect r;
+  gboolean was_floating;
+  if (kp_canvas_has_selection(self->canvas) &&
+      selection_pixmap(self, &sel, &r, &was_floating)) {
+    kp_image_flip(sel, horizontal);
+    apply_selection_transform(self,
+                              horizontal ? _("Flip Selection Horizontally")
+                                         : _("Flip Selection Vertically"),
+                              sel, r, was_floating, r);
+    return;
+  }
+
+  KpImage *img = kp_document_image(self->doc);
   KpImage *before = kp_image_copy(img);   /* the history keeps the old orientation */
   kp_image_flip(img, horizontal);
   push_history(self,
@@ -1132,18 +1277,319 @@ action_flip(GSimpleAction *action, GVariant *param, gpointer user_data)
   update_title(self);
 }
 
+/* Rotate by any angle, clockwise positive, on the selection when there
+ * is one (about its centre, as the quarter turns always did) and on the
+ * whole image otherwise. Quarter turns stay pixel-exact inside
+ * kp_image_rotated_angle(). */
+static void
+rotate_by_degrees(KpWindow *self, double degrees)
+{
+  double normalized = fmod(fmod(degrees, 360.0) + 360.0, 360.0);
+  if (fabs(normalized) < 1e-9)
+    return;
+
+  char name[64];
+  if (fabs(normalized - 90.0) < 1e-9)
+    g_snprintf(name, sizeof(name), "%s", _("Rotate 90°"));
+  else if (fabs(normalized - 180.0) < 1e-9)
+    g_snprintf(name, sizeof(name), "%s", _("Rotate 180°"));
+  else if (fabs(normalized - 270.0) < 1e-9)
+    g_snprintf(name, sizeof(name), "%s", _("Rotate 270°"));
+  else
+    g_snprintf(name, sizeof(name), _("Rotate %g°"), normalized);
+
+  KpImage *sel = NULL;
+  KpRect r;
+  gboolean was_floating;
+  if (kp_canvas_has_selection(self->canvas) &&
+      selection_pixmap(self, &sel, &r, &was_floating)) {
+    KpImage *rotated = kp_image_rotated_angle(sel, degrees);
+    kp_image_free(sel);
+    KpRect nr = centred_on_rect(r, kp_image_width(rotated), kp_image_height(rotated));
+    char sel_name[96];
+    g_snprintf(sel_name, sizeof(sel_name), _("Selection: %s"), name);
+    apply_selection_transform(self, sel_name, rotated, nr, was_floating, r);
+    return;
+  }
+
+  apply_image_command(self,
+                      kp_image_rotated_angle(kp_document_image(self->doc), degrees), name);
+}
+
+/* The menu and accelerator paths reach a detailed name like
+ * win.rotate::90 with a *string* target variant. win.rotate declares
+ * an int32 parameter, so GLib refused those activations outright - the
+ * menu items even came up insensitive - and only programmatic int32
+ * activation (the tests) ever rotated. The quarter turns the menus
+ * offer are therefore their own parameterless actions below; win.rotate
+ * stays the typed entry point it always was. */
+static double
+rotate_param_degrees(GVariant *param)
+{
+  if (!param)
+    return 0.0;
+  if (g_variant_is_of_type(param, G_VARIANT_TYPE_INT32))
+    return (double) g_variant_get_int32(param);
+  if (g_variant_is_of_type(param, G_VARIANT_TYPE_DOUBLE))
+    return g_variant_get_double(param);
+  if (g_variant_is_of_type(param, G_VARIANT_TYPE_STRING)) {
+    const char *s = g_variant_get_string(param, NULL);
+    char *end = NULL;
+    double v = g_ascii_strtod(s, &end);
+    return (end != s) ? v : 0.0;
+  }
+  return 0.0;
+}
+
 static void
 action_rotate(GSimpleAction *action, GVariant *param, gpointer user_data)
 {
-  KpWindow *self = KP_WINDOW(user_data);
   (void) action;
+  rotate_by_degrees(KP_WINDOW(user_data), rotate_param_degrees(param));
+}
 
-  int degrees = (int) g_variant_get_int32(param);
-  const char *name = degrees == 180 ? _("Rotate 180°")
-                   : degrees == 270 ? _("Rotate 270°")
-                                    : _("Rotate 90°");
+static void
+action_rotate_90(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  (void) action; (void) param;
+  rotate_by_degrees(KP_WINDOW(user_data), 90.0);
+}
 
-  apply_image_command(self, kp_image_rotated(kp_document_image(self->doc), degrees), name);
+static void
+action_rotate_180(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  (void) action; (void) param;
+  rotate_by_degrees(KP_WINDOW(user_data), 180.0);
+}
+
+static void
+action_rotate_270(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  (void) action; (void) param;
+  rotate_by_degrees(KP_WINDOW(user_data), 270.0);
+}
+
+/* Rotate... (kpTransformRotateDialog): a direction and either a preset
+ * or a custom angle, remembered between openings. */
+static gboolean rotate_last_clockwise = TRUE;
+static int rotate_last_custom_angle = 0;
+
+static void
+rotate_custom_toggled(GtkCheckButton *button, gpointer user_data)
+{
+  GtkWidget *spin = GTK_WIDGET(user_data);
+  gtk_widget_set_sensitive(spin, gtk_check_button_get_active(button));
+}
+
+static void
+rotate_dialog_apply(GtkButton *button, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+
+  GtkWidget *cw = GTK_WIDGET(g_object_get_data(G_OBJECT(button), "kp-cw"));
+  GtkWidget *r90 = GTK_WIDGET(g_object_get_data(G_OBJECT(button), "kp-90"));
+  GtkWidget *r180 = GTK_WIDGET(g_object_get_data(G_OBJECT(button), "kp-180"));
+  GtkWidget *r270 = GTK_WIDGET(g_object_get_data(G_OBJECT(button), "kp-270"));
+  GtkWidget *spin = GTK_WIDGET(g_object_get_data(G_OBJECT(button), "kp-angle"));
+
+  gboolean clockwise = gtk_check_button_get_active(GTK_CHECK_BUTTON(cw));
+  int base = gtk_check_button_get_active(GTK_CHECK_BUTTON(r90)) ? 90
+           : gtk_check_button_get_active(GTK_CHECK_BUTTON(r180)) ? 180
+           : gtk_check_button_get_active(GTK_CHECK_BUTTON(r270)) ? 270
+           : (int) gtk_spin_button_get_value(GTK_SPIN_BUTTON(spin));
+
+  rotate_last_clockwise = clockwise;
+  rotate_last_custom_angle = (int) gtk_spin_button_get_value(GTK_SPIN_BUTTON(spin));
+
+  GtkWidget *dialog = gtk_widget_get_ancestor(GTK_WIDGET(button), ADW_TYPE_DIALOG);
+  if (dialog)
+    adw_dialog_close(ADW_DIALOG(dialog));
+
+  rotate_by_degrees(self, clockwise ? base : -base);
+}
+
+static void
+action_rotate_dialog(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) action; (void) param;
+
+  AdwDialog *dialog = adw_dialog_new();
+  adw_dialog_set_title(dialog, kp_canvas_has_selection(self->canvas)
+                                 ? _("Rotate Selection") : _("Rotate Image"));
+
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+  gtk_widget_set_margin_start(box, 18);
+  gtk_widget_set_margin_end(box, 18);
+  gtk_widget_set_margin_top(box, 18);
+  gtk_widget_set_margin_bottom(box, 18);
+
+  GtkWidget *cw = gtk_check_button_new_with_label(_("Clockwise"));
+  gtk_widget_set_name(cw, "kp-rotate-cw");
+  gtk_check_button_set_active(GTK_CHECK_BUTTON(cw), rotate_last_clockwise);
+  GtkWidget *ccw = gtk_check_button_new_with_label(_("Counterclockwise"));
+  gtk_widget_set_name(ccw, "kp-rotate-ccw");
+  gtk_check_button_set_group(GTK_CHECK_BUTTON(ccw), GTK_CHECK_BUTTON(cw));
+  gtk_check_button_set_active(GTK_CHECK_BUTTON(ccw), !rotate_last_clockwise);
+
+  GtkWidget *r90 = gtk_check_button_new_with_label(_("90 degrees"));
+  gtk_widget_set_name(r90, "kp-rotate-90");
+  GtkWidget *r180 = gtk_check_button_new_with_label(_("180 degrees"));
+  gtk_widget_set_name(r180, "kp-rotate-180");
+  gtk_check_button_set_group(GTK_CHECK_BUTTON(r180), GTK_CHECK_BUTTON(r90));
+  GtkWidget *r270 = gtk_check_button_new_with_label(_("270 degrees"));
+  gtk_widget_set_name(r270, "kp-rotate-270");
+  gtk_check_button_set_group(GTK_CHECK_BUTTON(r270), GTK_CHECK_BUTTON(r90));
+  GtkWidget *custom = gtk_check_button_new_with_label(_("Custom:"));
+  gtk_widget_set_name(custom, "kp-rotate-custom");
+  gtk_check_button_set_group(GTK_CHECK_BUTTON(custom), GTK_CHECK_BUTTON(r90));
+  gtk_check_button_set_active(GTK_CHECK_BUTTON(custom), rotate_last_custom_angle != 90 &&
+                              rotate_last_custom_angle != 180 && rotate_last_custom_angle != 270);
+
+  GtkWidget *spin = gtk_spin_button_new_with_range(-359, 359, 1);
+  gtk_widget_set_name(spin, "kp-rotate-angle");
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), rotate_last_custom_angle);
+  gtk_widget_set_sensitive(spin, gtk_check_button_get_active(GTK_CHECK_BUTTON(custom)));
+  g_signal_connect(custom, "toggled", G_CALLBACK(rotate_custom_toggled), spin);
+
+  GtkWidget *custom_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_box_append(GTK_BOX(custom_row), custom);
+  gtk_box_append(GTK_BOX(custom_row), spin);
+  gtk_box_append(GTK_BOX(custom_row), gtk_label_new(_("degrees")));
+
+  GtkWidget *apply = gtk_button_new_with_label(_("Rotate"));
+  gtk_widget_set_name(apply, "kp-rotate-apply");
+  gtk_widget_add_css_class(apply, "suggested-action");
+  gtk_widget_set_halign(apply, GTK_ALIGN_END);
+  g_object_set_data(G_OBJECT(apply), "kp-cw", cw);
+  g_object_set_data(G_OBJECT(apply), "kp-90", r90);
+  g_object_set_data(G_OBJECT(apply), "kp-180", r180);
+  g_object_set_data(G_OBJECT(apply), "kp-270", r270);
+  g_object_set_data(G_OBJECT(apply), "kp-angle", spin);
+  g_signal_connect(apply, "clicked", G_CALLBACK(rotate_dialog_apply), self);
+
+  gtk_box_append(GTK_BOX(box), cw);
+  gtk_box_append(GTK_BOX(box), ccw);
+  gtk_box_append(GTK_BOX(box), r90);
+  gtk_box_append(GTK_BOX(box), r180);
+  gtk_box_append(GTK_BOX(box), r270);
+  gtk_box_append(GTK_BOX(box), custom_row);
+  gtk_box_append(GTK_BOX(box), apply);
+  adw_dialog_set_child(dialog, box);
+  adw_dialog_present(dialog, GTK_WIDGET(self));
+}
+
+/* Skew (kpTransformSkewDialog): two angles, -89..89 degrees, negated
+ * into kpPixmapFX's convention on the way to kp_image_skewed(). */
+static void
+skew_apply(GtkButton *button, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+
+  GtkWidget *h_spin = GTK_WIDGET(g_object_get_data(G_OBJECT(button), "kp-h"));
+  GtkWidget *v_spin = GTK_WIDGET(g_object_get_data(G_OBJECT(button), "kp-v"));
+  int hangle = (int) gtk_spin_button_get_value(GTK_SPIN_BUTTON(h_spin));
+  int vangle = (int) gtk_spin_button_get_value(GTK_SPIN_BUTTON(v_spin));
+
+  GtkWidget *dialog = gtk_widget_get_ancestor(GTK_WIDGET(button), ADW_TYPE_DIALOG);
+  if (dialog)
+    adw_dialog_close(ADW_DIALOG(dialog));
+
+  if (hangle == 0 && vangle == 0)
+    return;
+
+  KpImage *sel = NULL;
+  KpRect r;
+  gboolean was_floating;
+  if (kp_canvas_has_selection(self->canvas) &&
+      selection_pixmap(self, &sel, &r, &was_floating)) {
+    KpImage *skewed = kp_image_skewed(sel, -hangle, -vangle);
+    kp_image_free(sel);
+    KpRect nr = centred_on_rect(r, kp_image_width(skewed), kp_image_height(skewed));
+    apply_selection_transform(self, _("Skew Selection"), skewed, nr, was_floating, r);
+    return;
+  }
+
+  apply_image_command(self,
+                      kp_image_skewed(kp_document_image(self->doc), -hangle, -vangle),
+                      _("Skew Image"));
+}
+
+static void
+action_skew(GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) action; (void) param;
+
+  AdwDialog *dialog = adw_dialog_new();
+  adw_dialog_set_title(dialog, kp_canvas_has_selection(self->canvas)
+                                 ? _("Skew Selection") : _("Skew Image"));
+
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+  gtk_widget_set_margin_start(box, 18);
+  gtk_widget_set_margin_end(box, 18);
+  gtk_widget_set_margin_top(box, 18);
+  gtk_widget_set_margin_bottom(box, 18);
+
+  GtkWidget *h_spin = gtk_spin_button_new_with_range(-89, 89, 1);
+  gtk_widget_set_name(h_spin, "kp-skew-h");
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(h_spin), 0);
+  GtkWidget *v_spin = gtk_spin_button_new_with_range(-89, 89, 1);
+  gtk_widget_set_name(v_spin, "kp-skew-v");
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(v_spin), 0);
+
+  GtkWidget *h_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_box_append(GTK_BOX(h_row), gtk_label_new(_("Horizontal (degrees)")));
+  gtk_box_append(GTK_BOX(h_row), h_spin);
+  GtkWidget *v_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_box_append(GTK_BOX(v_row), gtk_label_new(_("Vertical (degrees)")));
+  gtk_box_append(GTK_BOX(v_row), v_spin);
+
+  GtkWidget *apply = gtk_button_new_with_label(_("Apply"));
+  gtk_widget_set_name(apply, "kp-skew-apply");
+  gtk_widget_add_css_class(apply, "suggested-action");
+  gtk_widget_set_halign(apply, GTK_ALIGN_END);
+  g_object_set_data(G_OBJECT(apply), "kp-h", h_spin);
+  g_object_set_data(G_OBJECT(apply), "kp-v", v_spin);
+  g_signal_connect(apply, "clicked", G_CALLBACK(skew_apply), self);
+
+  gtk_box_append(GTK_BOX(box), h_row);
+  gtk_box_append(GTK_BOX(box), v_row);
+  gtk_box_append(GTK_BOX(box), apply);
+  adw_dialog_set_child(dialog, box);
+  adw_dialog_present(dialog, GTK_WIDGET(self));
+}
+
+/* KolourPaint's Resize / Scale dialog (kpTransformResizeScaleDialog):
+ * Resize changes the canvas size and leaves the pixels alone - new area
+ * on the right and bottom, or the picture cut at the right and bottom -
+ * while Scale stretches the pixels themselves (nearest-neighbour, hard
+ * edges back) and Smooth Scale blends them. The old dialog here only
+ * ever scaled while calling itself Resize, and it closed the dialog
+ * before reading the spins back, which could read values out of widgets
+ * the close had already torn down. */
+static void
+resize_keep_aspect(GtkSpinButton *spin, gpointer user_data)
+{
+  (void) user_data;
+  GtkWidget *keep = GTK_WIDGET(g_object_get_data(G_OBJECT(spin), "kp-keep"));
+  GtkWidget *other = GTK_WIDGET(g_object_get_data(G_OBJECT(spin), "kp-other"));
+  if (!keep || !other || !gtk_check_button_get_active(GTK_CHECK_BUTTON(keep)))
+    return;
+
+  int orig_w = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(keep), "kp-orig-w"));
+  int orig_h = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(keep), "kp-orig-h"));
+  if (orig_w < 1 || orig_h < 1)
+    return;
+
+  double value = gtk_spin_button_get_value(spin);
+  double fitted = g_object_get_data(G_OBJECT(spin), "kp-is-width")
+                    ? value * (double) orig_h / (double) orig_w
+                    : value * (double) orig_w / (double) orig_h;
+
+  g_signal_handlers_block_by_func(other, G_CALLBACK(resize_keep_aspect), user_data);
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(other), CLAMP(lround(fitted), 1.0, 8192.0));
+  g_signal_handlers_unblock_by_func(other, G_CALLBACK(resize_keep_aspect), user_data);
 }
 
 static void
@@ -1153,21 +1599,30 @@ resize_apply(GtkButton *button, gpointer user_data)
 
   GtkWidget *width  = GTK_WIDGET(g_object_get_data(G_OBJECT(button), "kp-width"));
   GtkWidget *height = GTK_WIDGET(g_object_get_data(G_OBJECT(button), "kp-height"));
+  GtkWidget *op_resize = GTK_WIDGET(g_object_get_data(G_OBJECT(button), "kp-op-resize"));
+  GtkWidget *op_smooth = GTK_WIDGET(g_object_get_data(G_OBJECT(button), "kp-op-smooth"));
+
+  /* Read everything before closing: closing can dispose the dialog and
+   * the spins with it. */
+  int w = (int) gtk_spin_button_get_value(GTK_SPIN_BUTTON(width));
+  int h = (int) gtk_spin_button_get_value(GTK_SPIN_BUTTON(height));
+  gboolean do_resize = gtk_check_button_get_active(GTK_CHECK_BUTTON(op_resize));
+  gboolean smooth = gtk_check_button_get_active(GTK_CHECK_BUTTON(op_smooth));
 
   GtkWidget *dialog = gtk_widget_get_ancestor(GTK_WIDGET(button), ADW_TYPE_DIALOG);
   if (dialog)
     adw_dialog_close(ADW_DIALOG(dialog));
 
-  int w = (int) gtk_spin_button_get_value(GTK_SPIN_BUTTON(width));
-  int h = (int) gtk_spin_button_get_value(GTK_SPIN_BUTTON(height));
-
   KpImage *img = kp_document_image(self->doc);
   if (w == kp_image_width(img) && h == kp_image_height(img))
     return;
 
-  /* Nearest-neighbour, like KolourPaint's scale: an editor wants hard edges
-   * back, not a blur. */
-  apply_image_command(self, kp_image_scaled(img, w, h, FALSE), _("Resize Image"));
+  if (do_resize)
+    apply_image_command(self, kp_image_extended(img, w, h), _("Resize Image"));
+  else if (smooth)
+    apply_image_command(self, kp_image_scaled(img, w, h, TRUE), _("Smooth Scale Image"));
+  else
+    apply_image_command(self, kp_image_scaled(img, w, h, FALSE), _("Scale Image"));
 }
 
 static void
@@ -1177,7 +1632,7 @@ action_resize(GSimpleAction *action, GVariant *param, gpointer user_data)
   (void) action; (void) param;
 
   AdwDialog *dialog = adw_dialog_new();
-  adw_dialog_set_title(dialog, _("Resize Image"));
+  adw_dialog_set_title(dialog, _("Resize / Scale"));
 
   GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
   gtk_widget_set_margin_start(box, 18);
@@ -1187,10 +1642,38 @@ action_resize(GSimpleAction *action, GVariant *param, gpointer user_data)
 
   KpImage *img = kp_document_image(self->doc);
 
+  /* Operation: Resize keeps the pixels and changes the canvas, the two
+   * scales stretch the pixels to the new size. */
+  GtkWidget *op_resize = gtk_check_button_new_with_label(_("Resize"));
+  gtk_widget_set_name(op_resize, "kp-resize-op-resize");
+  gtk_check_button_set_active(GTK_CHECK_BUTTON(op_resize), TRUE);
+  GtkWidget *op_scale = gtk_check_button_new_with_label(_("Scale"));
+  gtk_widget_set_name(op_scale, "kp-resize-op-scale");
+  gtk_check_button_set_group(GTK_CHECK_BUTTON(op_scale), GTK_CHECK_BUTTON(op_resize));
+  GtkWidget *op_smooth = gtk_check_button_new_with_label(_("Smooth Scale"));
+  gtk_widget_set_name(op_smooth, "kp-resize-op-smooth");
+  gtk_check_button_set_group(GTK_CHECK_BUTTON(op_smooth), GTK_CHECK_BUTTON(op_resize));
+
   GtkWidget *width = gtk_spin_button_new_with_range(1, 8192, 1);
+  gtk_widget_set_name(width, "kp-resize-width");
   gtk_spin_button_set_value(GTK_SPIN_BUTTON(width), kp_image_width(img));
   GtkWidget *height = gtk_spin_button_new_with_range(1, 8192, 1);
+  gtk_widget_set_name(height, "kp-resize-height");
   gtk_spin_button_set_value(GTK_SPIN_BUTTON(height), kp_image_height(img));
+
+  GtkWidget *keep = gtk_check_button_new_with_label(_("Keep aspect ratio"));
+  gtk_widget_set_name(keep, "kp-resize-keep-aspect");
+  g_object_set_data(G_OBJECT(keep), "kp-orig-w",
+                    GINT_TO_POINTER(kp_image_width(img)));
+  g_object_set_data(G_OBJECT(keep), "kp-orig-h",
+                    GINT_TO_POINTER(kp_image_height(img)));
+  g_object_set_data(G_OBJECT(width), "kp-other", height);
+  g_object_set_data(G_OBJECT(width), "kp-keep", keep);
+  g_object_set_data(G_OBJECT(width), "kp-is-width", GINT_TO_POINTER(1));
+  g_object_set_data(G_OBJECT(height), "kp-other", width);
+  g_object_set_data(G_OBJECT(height), "kp-keep", keep);
+  g_signal_connect(width, "value-changed", G_CALLBACK(resize_keep_aspect), self);
+  g_signal_connect(height, "value-changed", G_CALLBACK(resize_keep_aspect), self);
 
   GtkWidget *w_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
   gtk_box_append(GTK_BOX(w_row), gtk_label_new(_("Width")));
@@ -1201,17 +1684,22 @@ action_resize(GSimpleAction *action, GVariant *param, gpointer user_data)
   gtk_box_append(GTK_BOX(h_row), height);
 
   GtkWidget *apply = gtk_button_new_with_label(_("Resize"));
+  gtk_widget_set_name(apply, "kp-resize-apply");
   gtk_widget_add_css_class(apply, "suggested-action");
   gtk_widget_set_halign(apply, GTK_ALIGN_END);
 
-  /* the handler runs while the dialog is still alive, so its widgets are safe
-   * to reach through the button */
   g_object_set_data(G_OBJECT(apply), "kp-width", width);
   g_object_set_data(G_OBJECT(apply), "kp-height", height);
+  g_object_set_data(G_OBJECT(apply), "kp-op-resize", op_resize);
+  g_object_set_data(G_OBJECT(apply), "kp-op-smooth", op_smooth);
   g_signal_connect(apply, "clicked", G_CALLBACK(resize_apply), self);
 
+  gtk_box_append(GTK_BOX(box), op_resize);
+  gtk_box_append(GTK_BOX(box), op_scale);
+  gtk_box_append(GTK_BOX(box), op_smooth);
   gtk_box_append(GTK_BOX(box), w_row);
   gtk_box_append(GTK_BOX(box), h_row);
+  gtk_box_append(GTK_BOX(box), keep);
   gtk_box_append(GTK_BOX(box), apply);
   adw_dialog_set_child(dialog, box);
 
@@ -1230,6 +1718,21 @@ typedef void (*KpEffectFn) (KpImage *, KpRect);
 static void
 apply_effect(KpWindow *self, const char *name, KpEffectFn fn)
 {
+  /* A floating selection gets the effect on its own pixmap, in place -
+   * settling it first and effecting the rectangle would hit the base
+   * pixels showing through its transparent corners, which are not part
+   * of the selection. Like a resize-handle drag, that records nothing
+   * until the pixmap lands. */
+  if (kp_canvas_has_selection(self->canvas) && kp_canvas_has_floating(self->canvas)) {
+    KpImage *floating = kp_canvas_peek_floating(self->canvas);
+    fn(floating, (KpRect){ 0, 0, kp_image_width(floating), kp_image_height(floating) });
+    kp_document_set_modified(self->doc, TRUE);
+    gtk_widget_queue_draw(GTK_WIDGET(self->canvas));
+    update_status(self);
+    update_title(self);
+    return;
+  }
+
   settle(self, NULL);
 
   KpRect r = kp_canvas_has_selection(self->canvas) ? clipped_selection(self)
@@ -2021,10 +2524,12 @@ build_menu(void)
   g_menu_append(image, _("Auto Crop"), "win.auto-crop");
   g_menu_append(image, _("Flip Horizontally"), "win.flip::h");
   g_menu_append(image, _("Flip Vertically"),   "win.flip::v");
-  g_menu_append(image, _("Rotate 90°"),        "win.rotate::90");
-  g_menu_append(image, _("Rotate 180°"),       "win.rotate::180");
-  g_menu_append(image, _("Rotate 270°"),       "win.rotate::270");
-  g_menu_append(image, _("Resize Image…"),     "win.resize");
+  g_menu_append(image, _("Rotate 90°"),        "win.rotate-90");
+  g_menu_append(image, _("Rotate 180°"),       "win.rotate-180");
+  g_menu_append(image, _("Rotate 270°"),       "win.rotate-270");
+  g_menu_append(image, _("Rotate…"),           "win.rotate-dialog");
+  g_menu_append(image, _("Skew…"),             "win.skew");
+  g_menu_append(image, _("Resize / Scale…"),     "win.resize");
   g_menu_append_submenu(menu, _("Image"), G_MENU_MODEL(image));
 
   GMenu *colors = g_menu_new();
@@ -2247,6 +2752,12 @@ kp_window_init(KpWindow *self)
   self->scrolled = gtk_scrolled_window_new();
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(self->scrolled),
                                  GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+  /* No kinetic touch panning: its drag gesture steals the touch
+   * sequence from the canvas, so a canvas zoomed past the viewport
+   * panned instead of drawing (and at fit zoom the stroke arrived as
+   * one straight line). Wheel, trackpad scroll, and scrollbars still
+   * scroll, and the Hand tool pans by touch drag like by mouse. */
+  gtk_scrolled_window_set_kinetic_scrolling(GTK_SCROLLED_WINDOW(self->scrolled), FALSE);
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(self->scrolled), GTK_WIDGET(self->canvas));
 
   /* A floor on the window size so an empty canvas never squeezes the sidebar.
@@ -2271,6 +2782,8 @@ kp_window_init(KpWindow *self)
   g_signal_connect(self->canvas, "selection-changed", G_CALLBACK(on_selection_changed), self);
   g_signal_connect(self->canvas, "preview-changed", G_CALLBACK(on_preview_changed), self);
   g_signal_connect(self->canvas, "color-picked", G_CALLBACK(on_color_picked), self);
+  g_signal_connect(self->canvas, "selection-context-menu",
+                   G_CALLBACK(on_selection_context_menu), self);
 
   /* The polygon tool needs Enter / Backspace / Escape mid-shape. The canvas is
    * not focusable (the tools are driven by the pointer), so the window listens
@@ -2351,6 +2864,11 @@ kp_window_init(KpWindow *self)
     { "crop",             action_crop,             NULL, NULL, NULL, { 0 } },
     { "flip",             action_flip,             "s",  NULL, NULL, { 0 } },
     { "rotate",           action_rotate,           "i",  NULL, NULL, { 0 } },
+    { "rotate-90",        action_rotate_90,        NULL, NULL, NULL, { 0 } },
+    { "rotate-180",       action_rotate_180,       NULL, NULL, NULL, { 0 } },
+    { "rotate-270",       action_rotate_270,       NULL, NULL, NULL, { 0 } },
+    { "rotate-dialog",    action_rotate_dialog,    NULL, NULL, NULL, { 0 } },
+    { "skew",             action_skew,             NULL, NULL, NULL, { 0 } },
     { "resize",           action_resize,           NULL, NULL, NULL, { 0 } },
     { "auto-crop",        action_auto_crop,        NULL, NULL, NULL, { 0 } },
     { "invert",           action_invert,           NULL, NULL, NULL, { 0 } },

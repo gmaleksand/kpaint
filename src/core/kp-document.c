@@ -84,10 +84,18 @@ kp_document_path(KpDocument *doc)
 void
 kp_document_set_path(KpDocument *doc, const char *path)
 {
+  /* Duplicate first, free second: kp_document_save() is routinely handed
+   * kp_document_path(doc) itself (Ctrl+S on an already-named file), so
+   * freeing doc->path before copying it read freed memory and handed
+   * back a mangled name - the title bar then disagreed with the file on
+   * disk, and the next save wrote to the mangled name. */
+  char *new_path = g_strdup(path);
+  char *new_name = path ? g_path_get_basename(path) : g_strdup(_("Untitled"));
+
   g_free(doc->path);
-  doc->path = g_strdup(path);
+  doc->path = new_path;
   g_free(doc->display_name);
-  doc->display_name = path ? g_path_get_basename(path) : g_strdup(_("Untitled"));
+  doc->display_name = new_name;
 }
 
 const char *

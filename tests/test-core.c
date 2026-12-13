@@ -430,6 +430,17 @@ test_document_io(void)
   g_assert_nonnull(kp_document_path(doc));
   g_assert_false(kp_document_is_modified(doc));
 
+  /* Ctrl+S on an already-named file saves to kp_document_path(doc)
+   * itself. That aliased the string set_path() freed before copying,
+   * so the document name came back mangled after every such save. */
+  kp_document_set_modified(doc, TRUE);
+  g_assert_true(kp_document_save(doc, kp_document_path(doc), &err));
+  g_assert_cmpstr(kp_document_path(doc), ==, path);
+  g_assert_cmpstr(kp_document_display_name(doc), ==, "kpaint-io-test.png");
+  g_assert_false(kp_document_is_modified(doc));
+  kp_document_set_path(doc, kp_document_path(doc));
+  g_assert_cmpstr(kp_document_path(doc), ==, path);
+
   KpDocument *back = kp_document_load(path, &err);
   g_assert_nonnull(back);
   g_assert_cmpint(kp_document_width(back), ==, 16);
@@ -998,6 +1009,132 @@ test_draw_polygon(void)
   kp_image_free(line);
 }
 
+/* kpToolCurve's DrawCurveShape mapping: [start, end, control1, control2];
+ * two points are the straight line, three put both controls on pts[2]. */
+static void
+test_draw_curve(void)
+{
+  KpColor red = kp_color_new(255, 0, 0, 255);
+
+  KpImage *line = kp_image_new(40, 30);
+  KpPoint seg[] = { { 2, 15 }, { 38, 15 } };
+  kp_image_draw_curve(line, seg, 2, red, 3);
+  g_assert_true(kp_color_equal(kp_image_get_color(line, 20, 15), red));
+  g_assert_cmpuint(kp_image_get_color(line, 20, 5).a, ==, 0);
+
+  /* both controls above the midpoint: the cubic's midpoint is at
+   * y = (20 + 3*2 + 3*2 + 20) / 8 = 6.5 for a (2,20)->(38,20) curve */
+  KpImage *arc = kp_image_new(40, 30);
+  KpPoint one[] = { { 2, 20 }, { 38, 20 }, { 20, 2 } };
+  kp_image_draw_curve(arc, one, 3, red, 3);
+  g_assert_cmpuint(kp_image_get_color(arc, 20, 7).r, ==, 255);
+  g_assert_cmpuint(kp_image_get_color(arc, 20, 20).a, ==, 0);   /* the chord stays empty */
+
+  /* two distinct controls bend it sideways as well */
+  KpImage *curve = kp_image_new(60, 40);
+  KpPoint two[] = { { 4, 30 }, { 56, 30 }, { 10, 2 }, { 50, 2 } };
+  kp_image_draw_curve(curve, two, 4, red, 3);
+  g_assert_cmpuint(kp_image_get_color(curve, 30, 10).r, ==, 255);
+  g_assert_cmpuint(kp_image_get_color(curve, 30, 30).a, ==, 0);
+
+  kp_image_free(line);
+  kp_image_free(arc);
+  kp_image_free(curve);
+}
+
+/* kpPixmapFX::skew convention: (x,y) -> (x + y*tan(h), y + x*tan(v)),
+ * re-origined to the bounding box, transparent outside. */
+static void
+test_skewed(void)
+{
+  KpImage *img = kp_image_new(2, 2);
+  KpColor a = kp_color_new(255, 0, 0, 255), b = kp_color_new(0, 255, 0, 255);
+  KpColor cq = kp_color_new(0, 0, 255, 255), d = kp_color_new(255, 255, 0, 255);
+  kp_image_set_color(img, 0, 0, a);
+  kp_image_set_color(img, 1, 0, b);
+  kp_image_set_color(img, 0, 1, cq);
+  kp_image_set_color(img, 1, 1, d);
+
+  /* 45 degrees horizontal: tan = 1, so the bottom row shifts a full
+   * row-width right and the result is 4 wide, 2 tall */
+  KpImage *skewed = kp_image_skewed(img, 45.0, 0.0);
+  g_assert_cmpint(kp_image_width(skewed), ==, 4);
+  g_assert_cmpint(kp_image_height(skewed), ==, 2);
+  g_assert_true(kp_color_equal(kp_image_get_color(skewed, 0, 0), a));
+  g_assert_true(kp_color_equal(kp_image_get_color(skewed, 1, 0), b));
+  g_assert_true(kp_color_equal(kp_image_get_color(skewed, 1, 1), cq));
+  g_assert_cmpuint(kp_image_get_color(skewed, 3, 0).a, ==, 0);   /* empty corner */
+  g_assert_cmpuint(kp_image_get_color(skewed, 0, 1).a, ==, 0);
+
+  /* zero angles are the identity */
+  KpImage *plain = kp_image_skewed(img, 0.0, 0.0);
+  g_assert_cmpint(kp_image_width(plain), ==, 2);
+  g_assert_true(kp_color_equal(kp_image_get_color(plain, 1, 1), d));
+
+  kp_image_free(img);
+  kp_image_free(skewed);
+  kp_image_free(plain);
+}
+
+/* Arbitrary-angle rotation (kpPixmapFX::rotate): clockwise about the
+ * centre into the bounding box, transparent corners, and quarter turns
+ * pixel-identical to the lossless path. */
+static void
+test_rotated_angle(void)
+{
+  KpColor red = kp_color_new(255, 0, 0, 255);
+
+  /* a lone top-left pixel turns clockwise: at 45 degrees it lands in the
+   * top row, right of centre - counter-clockwise would put it mid-left */
+  KpImage *dot = kp_image_new(3, 3);
+  kp_image_set_color(dot, 0, 0, red);
+  KpImage *turned = kp_image_rotated_angle(dot, 45.0);
+  g_assert_cmpint(kp_image_width(turned), ==, 4);
+  g_assert_cmpint(kp_image_height(turned), ==, 4);
+  g_assert_true(kp_color_equal(kp_image_get_color(turned, 2, 0), red));
+  g_assert_cmpuint(kp_image_get_color(turned, 0, 2).a, ==, 0);
+  g_assert_cmpuint(kp_image_get_color(turned, 0, 0).a, ==, 0);   /* empty corner */
+
+  /* a solid square stays solid in the middle */
+  KpImage *solid = kp_image_new(3, 3);
+  kp_image_clear(solid, red);
+  KpImage *solid45 = kp_image_rotated_angle(solid, 45.0);
+  g_assert_cmpuint(kp_image_get_color(solid45, 2, 2).r, ==, 255);
+
+  /* quarter turns through the angle API are the lossless rotation */
+  KpImage *pat = kp_image_new(3, 2);
+  for (int y = 0; y < 2; y++)
+    for (int x = 0; x < 3; x++)
+      kp_image_set_color(pat, x, y, kp_color_new(x * 80 + 10, y * 100 + 20, 128, 255));
+  KpImage *via_angle = kp_image_rotated_angle(pat, 90.0);
+  KpImage *via_quarter = kp_image_rotated(pat, 90);
+  g_assert_cmpint(kp_image_width(via_angle), ==, kp_image_width(via_quarter));
+  g_assert_cmpint(kp_image_height(via_angle), ==, kp_image_height(via_quarter));
+  for (int y = 0; y < kp_image_height(via_angle); y++)
+    for (int x = 0; x < kp_image_width(via_angle); x++)
+      g_assert_true(kp_color_equal(kp_image_get_color(via_angle, x, y),
+                                   kp_image_get_color(via_quarter, x, y)));
+
+  /* 0 and 360 are the identity, negatives normalise */
+  KpImage *same = kp_image_rotated_angle(pat, 360.0);
+  g_assert_cmpint(kp_image_width(same), ==, 3);
+  g_assert_true(kp_color_equal(kp_image_get_color(same, 2, 1), kp_image_get_color(pat, 2, 1)));
+  KpImage *neg = kp_image_rotated_angle(pat, -90.0);
+  KpImage *ccw = kp_image_rotated(pat, 270);
+  g_assert_true(kp_color_equal(kp_image_get_color(neg, 1, 1), kp_image_get_color(ccw, 1, 1)));
+
+  kp_image_free(dot);
+  kp_image_free(turned);
+  kp_image_free(solid);
+  kp_image_free(solid45);
+  kp_image_free(pat);
+  kp_image_free(via_angle);
+  kp_image_free(via_quarter);
+  kp_image_free(same);
+  kp_image_free(neg);
+  kp_image_free(ccw);
+}
+
 static void
 test_autocrop(void)
 {
@@ -1249,6 +1386,9 @@ main(int argc, char **argv)
   g_test_add_func("/effects/color-correction", test_effects_color_correction);
   g_test_add_func("/image/autocrop", test_autocrop);
   g_test_add_func("/image/polygon", test_draw_polygon);
+  g_test_add_func("/image/curve", test_draw_curve);
+  g_test_add_func("/image/skew", test_skewed);
+  g_test_add_func("/image/rotate-angle", test_rotated_angle);
   g_test_add_func("/image/blit-modes", test_blit_modes);
   g_test_add_func("/image/extended", test_extended);
   g_test_add_func("/text/editing", test_text_editing);

@@ -318,6 +318,33 @@ kp_image_draw_polygon(KpImage *img, const KpPoint *pts, int n, KpColor c,
   kp_end(img, cr);
 }
 
+void
+kp_image_draw_curve(KpImage *img, const KpPoint *pts, int n, KpColor c, int thickness)
+{
+  if (!pts || n < 2)
+    return;
+
+  KpPoint start = pts[0], end = pts[1];
+  KpPoint p, q;
+  if (n == 2) {
+    p = start; q = end;
+  } else if (n == 3) {
+    p = q = pts[2];
+  } else {
+    p = pts[2]; q = pts[3];
+  }
+
+  cairo_t *cr = kp_begin(img);
+  kp_source(cr, c);
+  cairo_set_line_width(cr, MAX(1, thickness));
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+  cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+  cairo_move_to(cr, start.x + 0.5, start.y + 0.5);
+  cairo_curve_to(cr, p.x + 0.5, p.y + 0.5, q.x + 0.5, q.y + 0.5, end.x + 0.5, end.y + 0.5);
+  cairo_stroke(cr);
+  kp_end(img, cr);
+}
+
 /* ------------------------------------------------------------- transforms */
 
 KpImage *
@@ -428,6 +455,116 @@ kp_image_rotated(const KpImage *img, int degrees)
       *kp_pixel(out, x, y) = *kp_pixel(img, sx, sy);
     }
   }
+
+  cairo_surface_mark_dirty(out->surface);
+  return out;
+}
+
+KpImage *
+kp_image_rotated_angle(const KpImage *img, double degrees)
+{
+  if (!img)
+    return NULL;
+
+  double normalized = fmod(fmod(degrees, 360.0) + 360.0, 360.0);
+
+  /* Quarter turns (and the full turn) go through the pixel-exact path:
+   * kpPixmapFX::isLosslessRotation() exists for the same reason, and a
+   * 90-degree turn through the generic sampler would soften edges that
+   * should only ever move. */
+  double nearest_quarter = lround(normalized / 90.0) * 90.0;
+  if (fabs(normalized - nearest_quarter) < 1e-9)
+    return kp_image_rotated(img, (int) nearest_quarter % 360);
+  if (fabs(normalized) < 1e-9 || fabs(normalized - 360.0) < 1e-9)
+    return kp_image_copy(img);
+
+  double rad = normalized * G_PI / 180.0;
+  double cos_r = cos(rad), sin_r = sin(rad);
+  double cx = img->width / 2.0, cy = img->height / 2.0;
+
+  /* Bounding box of the rotated corners, re-origined at its minimum
+   * (MatrixWithZeroOrigin), clockwise in screen coordinates: (1,0)
+   * turns toward (0,1) as the angle grows. */
+  double minx = 0.0, miny = 0.0, maxx = 0.0, maxy = 0.0;
+  const double corners[4][2] = {
+    { 0.0, 0.0 }, { (double) img->width, 0.0 },
+    { 0.0, (double) img->height }, { (double) img->width, (double) img->height },
+  };
+  for (int i = 0; i < 4; i++) {
+    double dx = corners[i][0] - cx, dy = corners[i][1] - cy;
+    double xf = cx + dx * cos_r - dy * sin_r;
+    double yf = cy + dx * sin_r + dy * cos_r;
+    if (i == 0) {
+      minx = maxx = xf;
+      miny = maxy = yf;
+    } else {
+      minx = MIN(minx, xf); maxx = MAX(maxx, xf);
+      miny = MIN(miny, yf); maxy = MAX(maxy, yf);
+    }
+  }
+
+  int ow = MAX(1, (int) lround(maxx - minx));
+  int oh = MAX(1, (int) lround(maxy - miny));
+  KpImage *out = kp_image_new(ow, oh);
+  kp_image_ensure_current(img);
+
+  /* Inverse-map each destination pixel centre (the transpose rotation)
+   * and sample nearest, as QPainter does without smoothing here. */
+  for (int y = 0; y < oh; y++)
+    for (int x = 0; x < ow; x++) {
+      double dx = x + 0.5 + minx - cx, dy = y + 0.5 + miny - cy;
+      double sx = cx + dx * cos_r + dy * sin_r;
+      double sy = cy - dx * sin_r + dy * cos_r;
+      int ix = (int) floor(sx), iy = (int) floor(sy);
+      if (ix >= 0 && iy >= 0 && ix < img->width && iy < img->height)
+        *kp_pixel(out, x, y) = *kp_pixel(img, ix, iy);
+    }
+
+  cairo_surface_mark_dirty(out->surface);
+  return out;
+}
+
+KpImage *
+kp_image_skewed(const KpImage *img, double hangle, double vangle)
+{
+  if (!img)
+    return NULL;
+
+  double th = tan(hangle * G_PI / 180.0), tv = tan(vangle * G_PI / 180.0);
+  double det = 1.0 - th * tv;
+  if (fabs(det) < 1e-9 || fabs(hangle) >= 90.0 || fabs(vangle) >= 90.0)
+    return kp_image_copy(img);
+
+  /* The parallelogram's bounding box, re-origined at its minimum corner
+   * (kpPixmapFX::MatrixWithZeroOrigin): no part of the picture is cut. */
+  double minx = 0.0, miny = 0.0, maxx = 0.0, maxy = 0.0;
+  const double corners[4][2] = {
+    { 0.0, 0.0 }, { (double) img->width, 0.0 },
+    { 0.0, (double) img->height }, { (double) img->width, (double) img->height },
+  };
+  for (int i = 0; i < 4; i++) {
+    double xf = corners[i][0] + corners[i][1] * th;
+    double yf = corners[i][1] + corners[i][0] * tv;
+    minx = MIN(minx, xf); maxx = MAX(maxx, xf);
+    miny = MIN(miny, yf); maxy = MAX(maxy, yf);
+  }
+
+  int ow = MAX(1, (int) lround(maxx - minx));
+  int oh = MAX(1, (int) lround(maxy - miny));
+  KpImage *out = kp_image_new(ow, oh);
+  kp_image_ensure_current(img);
+
+  /* Inverse-map each destination pixel centre through the shear's
+   * inverse. Outside the source parallelogram stays transparent. */
+  for (int y = 0; y < oh; y++)
+    for (int x = 0; x < ow; x++) {
+      double dx = x + 0.5 + minx, dy = y + 0.5 + miny;
+      double sx = (dx - th * dy) / det;
+      double sy = (dy - tv * dx) / det;
+      int ix = (int) floor(sx), iy = (int) floor(sy);
+      if (ix >= 0 && iy >= 0 && ix < img->width && iy < img->height)
+        *kp_pixel(out, x, y) = *kp_pixel(img, ix, iy);
+    }
 
   cairo_surface_mark_dirty(out->surface);
   return out;

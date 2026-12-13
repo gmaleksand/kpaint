@@ -1481,6 +1481,630 @@ test_shape_preview_matches_commit(void)
   kp_image_free(img);
 }
 
+/* The curve tool (kpToolCurve): drag the start and end, drag two control
+ * points, and the fourth point landing finishes it; the other mouse
+ * button finishes early. The cubic's midpoint here is fixed by the
+ * Bezier weights: (20,120),(100,120) with controls (60,130),(80,90)
+ * passes through (67.5, 112.5) at t = 0.5. */
+static void
+test_curve_tool(void)
+{
+  KpImage *img = kp_image_new(200, 150);
+  KpCanvas *c = make_canvas(img, "curve");
+
+  kp_canvas_press(c, 20, 120, 1);
+  kp_canvas_motion(c, 100, 120);
+
+  /* still the initial line: the preview is the straight segment */
+  cairo_surface_t *shot = kp_canvas_render(c, 200, 150);
+  cairo_surface_flush(shot);
+  int r, g, b;
+  argb_pixel(shot, 60, 120, &r, &g, &b);
+  g_assert_cmpint(r, ==, 255);
+  g_assert_cmpint(g, ==, 0);
+  cairo_surface_destroy(shot);
+
+  kp_canvas_release(c, 100, 120);
+  kp_canvas_press(c, 60, 130, 1);  kp_canvas_release(c, 60, 130);
+  g_assert_cmpuint(kp_history_undo_depth(hist), ==, 0);   /* still only a rubber band */
+
+  kp_canvas_press(c, 80, 90, 1);
+  kp_canvas_motion(c, 80, 90);
+  kp_canvas_release(c, 80, 90);
+  g_assert_cmpuint(kp_history_undo_depth(hist), ==, 1);
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 67, 112), kp_color_new(255, 0, 0, 255)));
+
+  kp_history_undo(hist, &img);
+  g_assert_cmpuint(kp_image_get_color(img, 67, 112).a, ==, 0);
+  kp_history_redo(hist, &img);
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 67, 112), kp_color_new(255, 0, 0, 255)));
+
+  g_object_unref(c);
+  kp_image_free(img);
+
+  /* other-button click finishes early with the straight line */
+  img = kp_image_new(200, 150);
+  c = make_canvas(img, "curve");
+  kp_canvas_press(c, 20, 20, 1);
+  kp_canvas_motion(c, 100, 20);
+  kp_canvas_release(c, 100, 20);
+  kp_canvas_press(c, 60, 60, 3);
+  kp_canvas_release(c, 60, 60);
+  g_assert_cmpuint(kp_history_undo_depth(hist), ==, 1);
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 60, 20), kp_color_new(255, 0, 0, 255)));
+
+  /* Escape throws a curve away */
+  kp_canvas_press(c, 20, 100, 1);
+  kp_canvas_motion(c, 100, 100);
+  kp_canvas_release(c, 100, 100);
+  g_assert_true(kp_canvas_key(c, GDK_KEY_Escape, NULL));
+  g_assert_cmpuint(kp_history_undo_depth(hist), ==, 1);
+  g_assert_cmpuint(kp_image_get_color(img, 60, 100).a, ==, 0);
+
+  g_object_unref(c);
+  kp_image_free(img);
+}
+
+/* Flip, rotate and invert act on the selection when there is one
+ * (kpTransformFlip/RotateCommand). Flip and rotate transform the
+ * selection's own pixmap, held floating above an untouched surround:
+ * the image under the new rect keeps its pixels until the selection
+ * lands, and dragging the transformed selection away leaves the
+ * surround standing. (Baking the result into the image deleted the
+ * old rect and acquired the surrounding pixels inside the new one.) */
+static void
+test_selection_transforms(void)
+{
+  g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL);
+
+  AdwApplication *app = adw_application_new("org.gmaleksand.kpaint.test.selxform", G_APPLICATION_NON_UNIQUE);
+  g_application_register(G_APPLICATION(app), NULL, NULL);
+
+  KpWindow *win = KP_WINDOW(kp_window_new(app));
+  gtk_window_set_default_size(GTK_WINDOW(win), 1100, 760);
+  gtk_window_present(GTK_WINDOW(win));
+  pump(200);
+
+  KpCanvas *c = kp_window_get_canvas(win);
+  KpDocument *doc = kp_window_get_document(win);
+  GtkWidget *w = GTK_WIDGET(win);
+
+  KpImage *img = kp_image_new(100, 80);
+  kp_image_clear(img, kp_color_new(255, 255, 255, 255));   /* the surround */
+  kp_image_fill_rect(img, (KpRect){ 10, 10, 20, 20 }, kp_color_new(255, 0, 0, 255));
+  kp_image_fill_rect(img, (KpRect){ 30, 10, 20, 20 }, kp_color_new(0, 0, 255, 255));
+  kp_document_set_image(doc, img);
+  kp_canvas_set_image(c, img);
+  kp_canvas_set_zoom(c, 1.0);
+  kp_canvas_set_tool(c, kp_tool_find("select"));
+  kp_canvas_set_selection(c, (KpRect){ 10, 10, 40, 20 });
+
+  /* flip: the pixmap floats flipped over the hole, surround intact */
+  g_action_activate(win_action(w, "flip"), g_variant_new_string("h"));
+  g_assert_true(kp_canvas_has_floating(c));
+  KpImage *float_px = kp_canvas_peek_floating(c);
+  g_assert_true(kp_color_equal(kp_image_get_color(float_px, 5, 5), kp_color_new(0, 0, 255, 255)));
+  g_assert_true(kp_color_equal(kp_image_get_color(float_px, 35, 5), kp_color_new(255, 0, 0, 255)));
+  g_assert_cmpuint(kp_image_get_color(img, 15, 15).a, ==, 0);   /* the hole */
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 5, 15), kp_color_new(255, 255, 255, 255)));
+  g_assert_cmpuint(kp_document_width(doc), ==, 100);
+
+  /* transforming the floating pixmap again replaces it in place, hole
+   * and all: invert the flipped pixmap, then flip it back */
+  g_action_activate(win_action(w, "invert"), NULL);
+  g_assert_true(kp_color_equal(kp_image_get_color(float_px, 5, 5), kp_color_new(255, 255, 0, 255)));
+  g_assert_cmpuint(kp_image_get_color(img, 15, 15).a, ==, 0);   /* hole still just a hole */
+  g_action_activate(win_action(w, "flip"), g_variant_new_string("h"));
+  float_px = kp_canvas_peek_floating(c);   /* the old pixmap was replaced */
+  g_assert_true(kp_color_equal(kp_image_get_color(float_px, 5, 5), kp_color_new(0, 255, 255, 255)));
+
+  /* landing it puts the transformed pixmap where the hole is */
+  g_action_activate(win_action(w, "deselect"), NULL);
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 15, 15), kp_color_new(0, 255, 255, 255)));
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 45, 15), kp_color_new(255, 255, 0, 255)));
+
+  /* undo: unland, then unflip */
+  g_action_activate(win_action(w, "undo"), NULL);
+  g_action_activate(win_action(w, "undo"), NULL);
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 15, 15), kp_color_new(255, 0, 0, 255)));
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 5, 15), kp_color_new(255, 255, 255, 255)));
+
+  /* rotate 90 CW about the centre: (10,10,40,20) -> (20,0,20,40), red
+   * half on top in the pixmap; the image under the new rect is still
+   * the untouched surround until the selection lands */
+  kp_canvas_set_selection(c, (KpRect){ 10, 10, 40, 20 });
+  g_action_activate(win_action(w, "rotate"), g_variant_new_int32(90));
+  KpRect sel = kp_canvas_get_selection(c);
+  g_assert_cmpint(sel.x, ==, 20);
+  g_assert_cmpint(sel.y, ==, 0);
+  g_assert_cmpint(sel.w, ==, 20);
+  g_assert_cmpint(sel.h, ==, 40);
+  g_assert_true(kp_canvas_has_floating(c));
+  float_px = kp_canvas_peek_floating(c);
+  g_assert_true(kp_color_equal(kp_image_get_color(float_px, 5, 5), kp_color_new(255, 0, 0, 255)));
+  g_assert_true(kp_color_equal(kp_image_get_color(float_px, 5, 35), kp_color_new(0, 0, 255, 255)));
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 30, 5), kp_color_new(255, 255, 255, 255)));
+  g_assert_cmpuint(kp_image_get_color(img, 12, 12).a, ==, 0);   /* old corner: the hole */
+
+  /* dragging the rotated selection away leaves the surround standing -
+   * it was never part of the pixmap */
+  kp_canvas_press(c, 30, 12, 1);
+  kp_canvas_motion(c, 90, 12);
+  kp_canvas_release(c, 90, 12);
+  g_assert_cmpint(kp_canvas_get_selection(c).x, ==, 80);
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 30, 5), kp_color_new(255, 255, 255, 255)));
+
+  g_action_activate(win_action(w, "deselect"), NULL);
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 85, 5), kp_color_new(255, 0, 0, 255)));
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 30, 5), kp_color_new(255, 255, 255, 255)));
+
+  g_action_activate(win_action(w, "undo"), NULL);   /* unland */
+  g_action_activate(win_action(w, "undo"), NULL);   /* unrotate */
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 15, 15), kp_color_new(255, 0, 0, 255)));
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 45, 15), kp_color_new(0, 0, 255, 255)));
+
+  /* invert inside the selection only */
+  kp_canvas_set_selection(c, (KpRect){ 10, 10, 40, 20 });
+  g_action_activate(win_action(w, "invert"), NULL);
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 15, 15), kp_color_new(0, 255, 255, 255)));
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 5, 15), kp_color_new(255, 255, 255, 255)));
+
+  gtk_window_destroy(GTK_WINDOW(win));
+  g_object_unref(app);
+}
+
+/* Skew acts on the selection through its dialog: -45 degrees in the
+ * dialog is +45 for kpPixmapFX, so the bottom row shifts a full
+ * selection-height to the right, about the selection's centre. */
+static void
+test_selection_skew(void)
+{
+  g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL);
+
+  AdwApplication *app = adw_application_new("org.gmaleksand.kpaint.test.selskew", G_APPLICATION_NON_UNIQUE);
+  g_application_register(G_APPLICATION(app), NULL, NULL);
+
+  KpWindow *win = KP_WINDOW(kp_window_new(app));
+  gtk_window_set_default_size(GTK_WINDOW(win), 1100, 760);
+  gtk_window_present(GTK_WINDOW(win));
+  pump(200);
+
+  KpCanvas *c = kp_window_get_canvas(win);
+  KpDocument *doc = kp_window_get_document(win);
+  GtkWidget *w = GTK_WIDGET(win);
+
+  KpImage *img = kp_image_new(100, 80);
+  kp_image_clear(img, kp_color_new(255, 255, 255, 255));   /* the surround */
+  kp_image_fill_rect(img, (KpRect){ 10, 10, 20, 20 }, kp_color_new(255, 0, 0, 255));
+  kp_image_fill_rect(img, (KpRect){ 30, 10, 20, 20 }, kp_color_new(0, 0, 255, 255));
+  kp_document_set_image(doc, img);
+  kp_canvas_set_image(c, img);
+  kp_canvas_set_zoom(c, 1.0);
+  kp_canvas_set_tool(c, kp_tool_find("select"));
+  kp_canvas_set_selection(c, (KpRect){ 10, 10, 40, 20 });
+
+  g_action_activate(win_action(w, "skew"), NULL);
+  pump(50);
+  GtkWidget *h_spin = widget_named(w, "kp-skew-h");
+  GtkWidget *apply = widget_named(w, "kp-skew-apply");
+  g_assert_nonnull(h_spin);
+  g_assert_nonnull(apply);
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(h_spin), -45);
+  g_signal_emit_by_name(apply, "clicked");
+  pump(50);
+
+  /* 40x20 sheared by tan(45)=1 is 60x20, centred on (30,20): (0,10).
+   * The skewed pixmap floats there; the image under it - surround and
+   * hole alike - is untouched until it lands. In particular the
+   * pixmap's transparent top-right corner does not acquire the white
+   * surround, and that surround is not deleted either. */
+  KpRect sel = kp_canvas_get_selection(c);
+  g_assert_cmpint(sel.x, ==, 0);
+  g_assert_cmpint(sel.y, ==, 10);
+  g_assert_cmpint(sel.w, ==, 60);
+  g_assert_cmpint(sel.h, ==, 20);
+  g_assert_true(kp_canvas_has_floating(c));
+  KpImage *float_px = kp_canvas_peek_floating(c);
+  g_assert_true(kp_color_equal(kp_image_get_color(float_px, 0, 0), kp_color_new(255, 0, 0, 255)));
+  g_assert_cmpuint(kp_image_get_color(float_px, 59, 0).a, ==, 0);   /* transparent corner */
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 59, 10), kp_color_new(255, 255, 255, 255)));
+  g_assert_cmpuint(kp_image_get_color(img, 49, 10).a, ==, 0);   /* old top-right: the hole */
+  g_assert_cmpuint(kp_document_width(doc), ==, 100);
+
+  /* landing composites the pixmap over the surround, corners included */
+  g_action_activate(win_action(w, "deselect"), NULL);
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 0, 10), kp_color_new(255, 0, 0, 255)));
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 59, 10), kp_color_new(255, 255, 255, 255)));
+
+  g_action_activate(win_action(w, "undo"), NULL);   /* unland */
+  g_action_activate(win_action(w, "undo"), NULL);   /* unskew */
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 15, 15), kp_color_new(255, 0, 0, 255)));
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 45, 15), kp_color_new(0, 0, 255, 255)));
+
+  gtk_window_destroy(GTK_WINDOW(win));
+  g_object_unref(app);
+}
+
+/* Find a widget by the text of a label inside it and climb to the
+ * clickable ancestor (a menu item or a button). */
+static GtkWidget *
+find_by_label(GtkWidget *root, const char *text)
+{
+  if (GTK_IS_LABEL(root) && g_strcmp0(gtk_label_get_text(GTK_LABEL(root)), text) == 0)
+    return root;
+  for (GtkWidget *ch = gtk_widget_get_first_child(root); ch; ch = gtk_widget_get_next_sibling(ch)) {
+    GtkWidget *hit = find_by_label(ch, text);
+    if (hit)
+      return hit;
+  }
+  return NULL;
+}
+
+static GtkWidget *
+clickable_for_label(GtkWidget *root, const char *text)
+{
+  GtkWidget *label = find_by_label(root, text);
+  if (!label)
+    return NULL;
+  for (GtkWidget *w = label; w; w = gtk_widget_get_parent(w)) {
+    if (GTK_IS_ACTIONABLE(w))
+      return w;
+  }
+  return label;
+}
+
+static void
+click_widget(GtkWidget *w)
+{
+  if (GTK_IS_BUTTON(w))
+    g_signal_emit_by_name(w, "clicked");
+  else
+    gtk_widget_activate(w);
+}
+
+/* The Rotate entries in the menus used to be detailed actions
+ * (win.rotate::90) whose string target GLib rejected against the
+ * action's int32 parameter, so the items came up insensitive and dead.
+ * Activating the action with a typed int32 in a test never showed that;
+ * clicking the real menu item does. */
+static void
+test_rotate_menu_click(void)
+{
+  g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL);
+
+  AdwApplication *app = adw_application_new("org.gmaleksand.kpaint.test.rotatemenu", G_APPLICATION_NON_UNIQUE);
+  g_application_register(G_APPLICATION(app), NULL, NULL);
+
+  KpWindow *win = KP_WINDOW(kp_window_new(app));
+  gtk_window_set_default_size(GTK_WINDOW(win), 1100, 760);
+  gtk_window_present(GTK_WINDOW(win));
+  pump(200);
+
+  KpCanvas *c = kp_window_get_canvas(win);
+  KpDocument *doc = kp_window_get_document(win);
+  GtkWidget *w = GTK_WIDGET(win);
+
+  KpImage *img = kp_image_new(40, 30);
+  kp_image_set_color(img, 0, 0, kp_color_new(255, 0, 0, 255));
+  kp_document_set_image(doc, img);
+  kp_canvas_set_image(c, img);
+  kp_canvas_set_zoom(c, 1.0);
+
+  /* the header-bar menu button is the one with the open-menu icon */
+  GtkWidget *menu_button = NULL;
+  /* (submenu items may already be in the tree, hidden, so only the
+   * click below proves anything) */
+
+  /* find every GtkMenuButton and pick the open-menu one */
+  GPtrArray *buttons = g_ptr_array_new();
+  GtkWidget *stack[64];
+  int sp = 0;
+  stack[sp++] = w;
+  while (sp > 0) {
+    GtkWidget *cur = stack[--sp];
+    if (GTK_IS_MENU_BUTTON(cur))
+      g_ptr_array_add(buttons, cur);
+    for (GtkWidget *ch = gtk_widget_get_first_child(cur); ch && sp < 64; ch = gtk_widget_get_next_sibling(ch))
+      stack[sp++] = ch;
+  }
+  for (guint i = 0; i < buttons->len; i++) {
+    GtkWidget *b = g_ptr_array_index(buttons, i);
+    if (g_strcmp0(gtk_menu_button_get_icon_name(GTK_MENU_BUTTON(b)), "open-menu-symbolic") == 0)
+      menu_button = b;
+  }
+  g_ptr_array_free(buttons, TRUE);
+  g_assert_nonnull(menu_button);
+
+  gtk_menu_button_popup(GTK_MENU_BUTTON(menu_button));
+  pump(50);
+
+  GtkWidget *item = clickable_for_label(w, "Rotate 90°");
+  g_assert_nonnull(item);
+  /* the reported bug: the item came up insensitive and dead */
+  g_assert_true(gtk_widget_get_sensitive(item));
+  click_widget(item);
+  pump(50);
+
+  g_assert_cmpint(kp_document_width(doc), ==, 30);
+  g_assert_cmpint(kp_document_height(doc), ==, 40);
+
+  gtk_window_destroy(GTK_WINDOW(win));
+  g_object_unref(app);
+}
+
+/* Rotate... rotates by an arbitrary angle (kpTransformRotateDialog):
+ * direction plus preset or custom degrees, whole image here and undoable. */
+static void
+test_rotate_dialog(void)
+{
+  g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL);
+
+  AdwApplication *app = adw_application_new("org.gmaleksand.kpaint.test.rotatedialog", G_APPLICATION_NON_UNIQUE);
+  g_application_register(G_APPLICATION(app), NULL, NULL);
+
+  KpWindow *win = KP_WINDOW(kp_window_new(app));
+  gtk_window_set_default_size(GTK_WINDOW(win), 1100, 760);
+  gtk_window_present(GTK_WINDOW(win));
+  pump(200);
+
+  KpCanvas *c = kp_window_get_canvas(win);
+  KpDocument *doc = kp_window_get_document(win);
+  GtkWidget *w = GTK_WIDGET(win);
+
+  KpImage *img = kp_image_new(40, 30);
+  kp_image_clear(img, kp_color_new(255, 0, 0, 255));
+  kp_document_set_image(doc, img);
+  kp_canvas_set_image(c, img);
+  kp_canvas_set_zoom(c, 1.0);
+
+  /* custom 45 degrees clockwise: 40x30 -> 49x49 ((40+30)/sqrt(2)) */
+  g_action_activate(win_action(w, "rotate-dialog"), NULL);
+  pump(50);
+  GtkWidget *custom = widget_named(w, "kp-rotate-custom");
+  GtkWidget *spin = widget_named(w, "kp-rotate-angle");
+  GtkWidget *apply = widget_named(w, "kp-rotate-apply");
+  g_assert_nonnull(custom);
+  g_assert_nonnull(spin);
+  g_assert_nonnull(apply);
+  gtk_check_button_set_active(GTK_CHECK_BUTTON(custom), TRUE);
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), 45);
+  g_signal_emit_by_name(apply, "clicked");
+  pump(50);
+
+  g_assert_cmpint(kp_document_width(doc), ==, 49);
+  g_assert_cmpint(kp_document_height(doc), ==, 49);
+  img = kp_document_image(doc);
+  g_assert_cmpuint(kp_image_get_color(img, 0, 0).a, ==, 0);      /* empty corner */
+  g_assert_cmpuint(kp_image_get_color(img, 24, 24).r, ==, 255);  /* centre stays */
+
+  g_action_activate(win_action(w, "undo"), NULL);
+  g_assert_cmpint(kp_document_width(doc), ==, 40);
+  g_assert_cmpint(kp_document_height(doc), ==, 30);
+
+  /* counterclockwise preset 90 is the 270-degree turn: dimensions swap */
+  g_action_activate(win_action(w, "rotate-dialog"), NULL);
+  pump(50);
+  GtkWidget *ccw = widget_named(w, "kp-rotate-ccw");
+  GtkWidget *r90 = widget_named(w, "kp-rotate-90");
+  apply = widget_named(w, "kp-rotate-apply");
+  g_assert_nonnull(ccw);
+  g_assert_nonnull(r90);
+  g_assert_nonnull(apply);
+  gtk_check_button_set_active(GTK_CHECK_BUTTON(ccw), TRUE);
+  gtk_check_button_set_active(GTK_CHECK_BUTTON(r90), TRUE);
+  g_signal_emit_by_name(apply, "clicked");
+  pump(50);
+  g_assert_cmpint(kp_document_width(doc), ==, 30);
+  g_assert_cmpint(kp_document_height(doc), ==, 40);
+
+  gtk_window_destroy(GTK_WINDOW(win));
+  g_object_unref(app);
+}
+
+/* Touch input wiring: touch drags reach the canvas through a
+ * touch-only GtkGestureDrag (the motion controller never sees finger
+ * motion, which is why touch strokes landed as one straight line),
+ * and the scrolled window's kinetic touch panning is off, because its
+ * gesture stole the sequence from the canvas when zoomed in. The
+ * touch-only flag is what keeps mouse and stylus on their existing
+ * click/motion path, claimed by nobody else. */
+static void
+test_touch_wiring(void)
+{
+  g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL);
+
+  AdwApplication *app = adw_application_new("org.gmaleksand.kpaint.test.touch", G_APPLICATION_NON_UNIQUE);
+  g_application_register(G_APPLICATION(app), NULL, NULL);
+
+  KpWindow *win = KP_WINDOW(kp_window_new(app));
+  gtk_window_set_default_size(GTK_WINDOW(win), 1100, 760);
+  gtk_window_present(GTK_WINDOW(win));
+  pump(200);
+
+  KpCanvas *c = kp_window_get_canvas(win);
+
+  gboolean found_touch_drag = FALSE;
+  GListModel *controllers = gtk_widget_observe_controllers(GTK_WIDGET(c));
+  guint n = g_list_model_get_n_items(controllers);
+  for (guint i = 0; i < n; i++) {
+    gpointer item = g_list_model_get_item(controllers, i);
+    if (GTK_IS_GESTURE_DRAG(item)) {
+      gboolean touch_only = FALSE;
+      g_object_get(item, "touch-only", &touch_only, NULL);
+      if (touch_only)
+        found_touch_drag = TRUE;
+    }
+    g_object_unref(item);
+  }
+  g_object_unref(controllers);
+  g_assert_true(found_touch_drag);
+
+  GtkWidget *scrolled = NULL;
+  for (GtkWidget *w = gtk_widget_get_parent(GTK_WIDGET(c)); w; w = gtk_widget_get_parent(w)) {
+    if (GTK_IS_SCROLLED_WINDOW(w)) {
+      scrolled = w;
+      break;
+    }
+  }
+  g_assert_nonnull(scrolled);
+  g_assert_false(gtk_scrolled_window_get_kinetic_scrolling(GTK_SCROLLED_WINDOW(scrolled)));
+
+  gtk_window_destroy(GTK_WINDOW(win));
+  g_object_unref(app);
+}
+
+static int context_menu_count;
+
+static void
+count_context_menu(KpCanvas *canvas, double x, double y, gpointer user_data)
+{
+  (void) canvas; (void) x; (void) y; (void) user_data;
+  context_menu_count++;
+}
+
+/* Right-click inside a selection (Selection tool) pops its menu instead
+ * of starting the right-button drag: KolourPaint's selectionToolRMBMenu.
+ * A right press outside the selection still starts a new band. */
+static void
+test_selection_context_menu(void)
+{
+  g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL);
+
+  AdwApplication *app = adw_application_new("org.gmaleksand.kpaint.test.selmenu", G_APPLICATION_NON_UNIQUE);
+  g_application_register(G_APPLICATION(app), NULL, NULL);
+
+  KpWindow *win = KP_WINDOW(kp_window_new(app));
+  gtk_window_set_default_size(GTK_WINDOW(win), 1100, 760);
+  gtk_window_present(GTK_WINDOW(win));
+  pump(200);
+
+  KpCanvas *c = kp_window_get_canvas(win);
+  KpDocument *doc = kp_window_get_document(win);
+
+  KpImage *img = kp_image_new(100, 80);
+  kp_image_fill_rect(img, (KpRect){ 20, 20, 30, 40 }, kp_color_new(255, 0, 0, 255));
+  kp_image_fill_rect(img, (KpRect){ 50, 20, 30, 40 }, kp_color_new(0, 0, 255, 255));
+  kp_document_set_image(doc, img);
+  kp_canvas_set_image(c, img);
+  kp_canvas_set_zoom(c, 1.0);
+  kp_canvas_set_tool(c, kp_tool_find("select"));
+  kp_canvas_set_selection(c, (KpRect){ 20, 20, 60, 40 });
+
+  context_menu_count = 0;
+  g_signal_connect(c, "selection-context-menu", G_CALLBACK(count_context_menu), NULL);
+
+  kp_canvas_press(c, 40, 40, 3);
+  kp_canvas_release(c, 40, 40);
+  pump(50);
+  g_assert_cmpint(context_menu_count, ==, 1);
+  g_assert_true(kp_canvas_has_selection(c));
+  g_assert_false(kp_canvas_get_tool(c)->dragging);
+
+  GtkWidget *pop = find_descendant(GTK_WIDGET(win), GTK_TYPE_POPOVER_MENU, NULL);
+  g_assert_nonnull(pop);
+  g_assert_true(gtk_widget_get_visible(pop));
+  gtk_popover_popdown(GTK_POPOVER(pop));
+
+  /* the menu's Flip entry is the same win.flip action: the pixmap
+   * floats flipped, and landing it puts it in the image */
+  g_action_activate(win_action(GTK_WIDGET(win), "flip"), g_variant_new_string("h"));
+  g_assert_true(kp_canvas_has_floating(c));
+  g_assert_true(kp_color_equal(kp_image_get_color(kp_canvas_peek_floating(c), 5, 20),
+                               kp_color_new(0, 0, 255, 255)));
+  g_action_activate(win_action(GTK_WIDGET(win), "deselect"), NULL);
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 25, 40), kp_color_new(0, 0, 255, 255)));
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 75, 40), kp_color_new(255, 0, 0, 255)));
+
+  /* right press outside the selection: no menu, a new band starts */
+  kp_canvas_press(c, 5, 5, 3);
+  g_assert_cmpint(context_menu_count, ==, 1);
+  g_assert_true(kp_canvas_get_tool(c)->dragging);
+  kp_canvas_release(c, 5, 5);
+
+  gtk_window_destroy(GTK_WINDOW(win));
+  g_object_unref(app);
+}
+
+/* Resize / Scale: Resize changes the canvas size and leaves the pixels
+ * where they are (new area transparent, picture cut at the new edge);
+ * Scale stretches the pixels to the new size. Both are one undo step,
+ * and Keep aspect ratio fits height to width. */
+static void
+test_resize_dialog(void)
+{
+  g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL);
+
+  AdwApplication *app = adw_application_new("org.gmaleksand.kpaint.test.resize", G_APPLICATION_NON_UNIQUE);
+  g_application_register(G_APPLICATION(app), NULL, NULL);
+
+  KpWindow *win = KP_WINDOW(kp_window_new(app));
+  gtk_window_set_default_size(GTK_WINDOW(win), 1100, 760);
+  gtk_window_present(GTK_WINDOW(win));
+  pump(200);
+
+  KpCanvas *c = kp_window_get_canvas(win);
+  KpDocument *doc = kp_window_get_document(win);
+  GtkWidget *w = GTK_WIDGET(win);
+
+  KpImage *img = kp_image_new(40, 30);
+  kp_image_set_color(img, 0, 0, kp_color_new(255, 0, 0, 255));
+  kp_image_set_color(img, 39, 29, kp_color_new(0, 0, 255, 255));
+  kp_document_set_image(doc, img);
+  kp_canvas_set_image(c, img);
+  kp_canvas_set_zoom(c, 1.0);
+
+  g_action_activate(win_action(w, "resize"), NULL);
+  pump(50);
+
+  GtkWidget *width = widget_named(w, "kp-resize-width");
+  GtkWidget *height = widget_named(w, "kp-resize-height");
+  GtkWidget *keep = widget_named(w, "kp-resize-keep-aspect");
+  GtkWidget *apply = widget_named(w, "kp-resize-apply");
+  g_assert_nonnull(width);
+  g_assert_nonnull(height);
+  g_assert_nonnull(keep);
+  g_assert_nonnull(apply);
+
+  gtk_check_button_set_active(GTK_CHECK_BUTTON(keep), TRUE);
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(width), 80);
+  pump(1);
+  g_assert_cmpint((int) gtk_spin_button_get_value(GTK_SPIN_BUTTON(height)), ==, 60);
+
+  g_signal_emit_by_name(apply, "clicked");
+  pump(50);
+  g_assert_cmpint(kp_document_width(doc), ==, 80);
+  g_assert_cmpint(kp_document_height(doc), ==, 60);
+  img = kp_document_image(doc);
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 0, 0), kp_color_new(255, 0, 0, 255)));
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 39, 29), kp_color_new(0, 0, 255, 255)));
+  g_assert_cmpuint(kp_image_get_color(img, 60, 45).a, ==, 0);   /* new transparent area */
+
+  g_action_activate(win_action(w, "undo"), NULL);
+  g_assert_cmpint(kp_document_width(doc), ==, 40);
+
+  /* Scale stretches the corner pixel to the new corner */
+  g_action_activate(win_action(w, "resize"), NULL);
+  pump(50);
+  width = widget_named(w, "kp-resize-width");
+  height = widget_named(w, "kp-resize-height");
+  apply = widget_named(w, "kp-resize-apply");
+  GtkWidget *scale = widget_named(w, "kp-resize-op-scale");
+  g_assert_nonnull(width);
+  g_assert_nonnull(apply);
+  g_assert_nonnull(scale);
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(width), 80);
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(height), 60);
+  gtk_check_button_set_active(GTK_CHECK_BUTTON(scale), TRUE);
+  g_signal_emit_by_name(apply, "clicked");
+  pump(50);
+  img = kp_document_image(doc);
+  g_assert_cmpint(kp_document_width(doc), ==, 80);
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 79, 59), kp_color_new(0, 0, 255, 255)));
+
+  gtk_window_destroy(GTK_WINDOW(win));
+  g_object_unref(app);
+}
+
 /* New / Open stop dead at the unsaved-changes prompt, and only the prompt's
  * answer decides whether the document is thrown away. */
 static void
@@ -2151,7 +2775,7 @@ test_accelerators(void)
     "win.zoom-in", "win.zoom-out", "win.zoom-actual", "win.zoom-fit",
     "win.select-all", "win.deselect", "win.cut", "win.copy", "win.paste",
     "win.delete-selection", "win.crop", "win.auto-crop", "win.resize",
-    "win.flip::v", "win.rotate::90", "win.rotate::270", "win.invert",
+    "win.flip::v", "win.rotate-90", "win.rotate-270", "win.rotate-dialog", "win.invert",
     "win.clear", "win.more-effects",
   };
 
@@ -2678,6 +3302,14 @@ main(int argc, char **argv)
   g_test_add_func("/ui/pen/undo", test_pen_drag_and_undo);
   g_test_add_func("/ui/polygon", test_polygon_tool);
   g_test_add_func("/ui/polygon/finish-other-button", test_polygon_finish_other_button);
+  g_test_add_func("/ui/curve", test_curve_tool);
+  g_test_add_func("/ui/select/transforms", test_selection_transforms);
+  g_test_add_func("/ui/select/skew", test_selection_skew);
+  g_test_add_func("/ui/rotate/menu-click", test_rotate_menu_click);
+  g_test_add_func("/ui/rotate/dialog", test_rotate_dialog);
+  g_test_add_func("/ui/touch-wiring", test_touch_wiring);
+  g_test_add_func("/ui/select/context-menu", test_selection_context_menu);
+  g_test_add_func("/ui/resize-dialog", test_resize_dialog);
   g_test_add_func("/ui/shift-constraints", test_shift_constraints);
   g_test_add_func("/ui/shape-preview", test_shape_preview_matches_commit);
   g_test_add_func("/ui/select/drag-trace", test_select_drag_leaves_no_trace);
