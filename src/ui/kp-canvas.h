@@ -76,6 +76,11 @@ gboolean     kp_canvas_has_selection(KpCanvas *canvas);
 void         kp_canvas_press   (KpCanvas *canvas, double wx, double wy, guint button);
 void         kp_canvas_motion  (KpCanvas *canvas, double wx, double wy);
 void         kp_canvas_release (KpCanvas *canvas, double wx, double wy);
+/* The Shift/Ctrl state the shape and line tools constrain to. The gesture
+ * and motion controllers copy it from each event's modifier state, so a
+ * drag picks Shift up and puts it down as the key moves; callers driving
+ * press/motion directly set it here instead. */
+void         kp_canvas_set_modifiers (KpCanvas *canvas, gboolean shift, gboolean control);
 /* Key presses forwarded to the active tool (the polygon and text tools
  * listen). utf8 is the typed text for printable keys, NULL otherwise. Returns
  * TRUE when the tool consumed the key, so the caller can stop propagating. */
@@ -92,6 +97,9 @@ void         kp_canvas_commit_text (KpCanvas *canvas);
  *   "modified"                      - the image or history changed
  *   "selection-changed"             - the selection moved or cleared (not an edit)
  *   "preview-changed"               - the rubber band moved (not an edit)
+ *   "color-picked"                  - the picker overwrote the primary or
+ *                                     secondary color in the context (not an
+ *                                     edit); read them back and show them
  */
 
 #endif /* KP_CANVAS_H */

@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "kp-tool.h"
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <string.h>
@@ -138,16 +139,111 @@ snapshot_commit(KpImage *before, KpImage *img, KpRect rect, KpToolContext *ctx, 
     ctx->changed(ctx);
 }
 
+/* ------------------------------------------------------- modifier keys */
+
+/* kpToolPolygonalBase::applyModifiers(): with Shift (and/or Ctrl) held, a
+ * line snaps to the nearest permitted angle - Shift alone allows
+ * 0/45/90 degrees, Ctrl alone 0/30/60/90, both together
+ * 0/30/45/60/90. Horizontal and vertical snap the free coordinate away
+ * (distance is not preserved); a diagonal preserves the distance from
+ * (x0, y0) and rounds each component before adding it, so the result is
+ * the same point whichever way the line was dragged. */
+static KpPoint
+clamp_segment_point(KpToolContext *ctx, int x0, int y0, int x, int y)
+{
+  KpPoint p = { x, y };
+  if (!ctx->shift_pressed && !ctx->control_pressed)
+    return p;
+
+  int diffx = x - x0, diffy = y - y0;
+  if (diffx == 0 && diffy == 0)
+    return p;
+
+  double ratio = diffx == 0 ? DBL_MAX : fabs((double) diffy / (double) diffx);
+
+  double angles[5];
+  int n_angles = 0;
+  angles[n_angles++] = 0.0;
+  if (ctx->control_pressed)
+    angles[n_angles++] = G_PI / 6.0;          /* 30 degrees */
+  if (ctx->shift_pressed)
+    angles[n_angles++] = G_PI / 4.0;          /* 45 degrees */
+  if (ctx->control_pressed)
+    angles[n_angles++] = G_PI / 3.0;          /* 60 degrees */
+  angles[n_angles++] = G_PI / 2.0;            /* 90 degrees */
+
+  double angle = angles[n_angles - 1];
+  for (int i = 0; i < n_angles - 1; i++) {
+    if (ratio < tan((angles[i] + angles[i + 1]) / 2.0)) {
+      angle = angles[i];
+      break;
+    }
+  }
+
+  if (angle == 0.0) {
+    p.y = y0;
+  } else if (angle == G_PI / 2.0) {
+    p.x = x0;
+  } else {
+    double dist = sqrt((double) diffx * diffx + (double) diffy * diffy);
+    int sgnx = diffx < 0 ? -1 : 1, sgny = diffy < 0 ? -1 : 1;
+    p.x = x0 + (int) lround(dist * cos(angle) * sgnx);
+    p.y = y0 + (int) lround(dist * sin(angle) * sgny);
+  }
+  return p;
+}
+
+/* kpToolRectangularBase::applyModifiers(): the rectangle (or ellipse) from
+ * the drag start to (cur_x, cur_y), centred on the start point when Ctrl
+ * is held, and squeezed to a square - the smaller side wins, anchored at
+ * the start corner (or kept centred under Ctrl) - when Shift is held. */
+static KpRect
+constrained_shape_rect(KpTool *tool, KpToolContext *ctx, int cur_x, int cur_y)
+{
+  int x0 = tool->start_x, y0 = tool->start_y;
+  int dx = cur_x - x0, dy = cur_y - y0;
+
+  KpRect r;
+  if (ctx->control_pressed)
+    r = (KpRect){ x0 - abs(dx), y0 - abs(dy), 2 * abs(dx) + 1, 2 * abs(dy) + 1 };
+  else
+    r = (KpRect){ MIN(x0, cur_x), MIN(y0, cur_y), abs(dx) + 1, abs(dy) + 1 };
+
+  if (ctx->shift_pressed) {
+    int s = MIN(r.w, r.h);
+    if (ctx->control_pressed) {
+      int cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+      r = (KpRect){ cx - s / 2, cy - s / 2, s, s };
+    } else {
+      if (dx < 0)
+        r.x += r.w - s;
+      if (dy < 0)
+        r.y += r.h - s;
+      r.w = r.h = s;
+    }
+  }
+  return r;
+}
+
 /* Shape tools: nothing is drawn during the drag, only previewed. */
 static void
 shape_commit(KpTool *tool, KpToolContext *ctx, const char *name, int kind)
 {
   int t = MAX(1, ctx->brush_width);
-  int x0 = MIN(tool->start_x, tool->cur_x), y0 = MIN(tool->start_y, tool->cur_y);
-  int x1 = MAX(tool->start_x, tool->cur_x), y1 = MAX(tool->start_y, tool->cur_y);
+  /* The same constrained rect the preview drew - a square under Shift,
+   * centred under Ctrl - so releasing the button lands the figure that
+   * was on screen. Lines carry their clamped endpoint in cur_x/cur_y. */
+  KpRect shape = constrained_shape_rect(tool, ctx, tool->cur_x, tool->cur_y);
+  int x0 = shape.x, y0 = shape.y;
+  int x1 = shape.x + shape.w - 1, y1 = shape.y + shape.h - 1;
 
   KpRect rect = { MIN(x0, x1) - t, MIN(y0, y1) - t,
                   (x1 - x0) + 2 * t + 1, (y1 - y0) + 2 * t + 1 };
+  if (kind == KP_PREVIEW_LINE) {
+    int lx0 = MIN(tool->start_x, tool->cur_x), ly0 = MIN(tool->start_y, tool->cur_y);
+    int lx1 = MAX(tool->start_x, tool->cur_x), ly1 = MAX(tool->start_y, tool->cur_y);
+    rect = (KpRect){ lx0 - t, ly0 - t, (lx1 - lx0) + 2 * t + 1, (ly1 - ly0) + 2 * t + 1 };
+  }
   rect = kp_rect_intersect(rect, (KpRect){ 0, 0, kp_image_width(ctx->image),
                                            kp_image_height(ctx->image) });
   if (!kp_rect_valid(rect))
@@ -163,11 +259,9 @@ shape_commit(KpTool *tool, KpToolContext *ctx, const char *name, int kind)
     kp_image_draw_line(ctx->image, tool->start_x, tool->start_y, tool->cur_x, tool->cur_y,
                        color, t);
   else if (kind == KP_PREVIEW_ELLIPSE)
-    kp_image_draw_ellipse(ctx->image, (KpRect){ x0, y0, x1 - x0 + 1, y1 - y0 + 1 },
-                          color, ctx->fill_shapes, t);
+    kp_image_draw_ellipse(ctx->image, shape, color, ctx->fill_shapes, t);
   else
-    kp_image_draw_rect(ctx->image, (KpRect){ x0, y0, x1 - x0 + 1, y1 - y0 + 1 },
-                       color, ctx->fill_shapes, t);
+    kp_image_draw_rect(ctx->image, shape, color, ctx->fill_shapes, t);
 
   snapshot_commit(before, ctx->image, rect, ctx, name);
 }
@@ -178,9 +272,14 @@ preview(KpTool *tool, KpToolContext *ctx, KpPreviewKind kind)
   if (!ctx->preview)
     return;
 
-  int x0 = MIN(tool->start_x, tool->cur_x), y0 = MIN(tool->start_y, tool->cur_y);
-  int x1 = MAX(tool->start_x, tool->cur_x), y1 = MAX(tool->start_y, tool->cur_y);
-  ctx->preview(ctx, kind, (KpRect){ x0, y0, x1 - x0 + 1, y1 - y0 + 1 }, ctx->fill_shapes);
+  /* Rectangles and ellipses preview their constrained rect; a line's rect
+   * is only its bounding box (the canvas draws the endpoints). */
+  KpRect r = kind == KP_PREVIEW_LINE
+               ? (KpRect){ MIN(tool->start_x, tool->cur_x), MIN(tool->start_y, tool->cur_y),
+                           abs(tool->cur_x - tool->start_x) + 1,
+                           abs(tool->cur_y - tool->start_y) + 1 }
+               : constrained_shape_rect(tool, ctx, tool->cur_x, tool->cur_y);
+  ctx->preview(ctx, kind, r, ctx->fill_shapes);
 }
 
 /* ---------------------------------------------------------------- tools */
@@ -257,14 +356,16 @@ shape_begin(KpTool *t, KpToolContext *ctx, int x, int y, guint button)
 static void
 line_update(KpTool *t, KpToolContext *ctx, int x, int y)
 {
-  t->cur_x = x; t->cur_y = y;
+  KpPoint p = clamp_segment_point(ctx, t->start_x, t->start_y, x, y);
+  t->cur_x = p.x; t->cur_y = p.y;
   preview(t, ctx, KP_PREVIEW_LINE);
 }
 
 static void
 line_end(KpTool *t, KpToolContext *ctx, int x, int y)
 {
-  t->cur_x = x; t->cur_y = y;
+  KpPoint p = clamp_segment_point(ctx, t->start_x, t->start_y, x, y);
+  t->cur_x = p.x; t->cur_y = p.y;
   if (ctx->preview)
     ctx->preview(ctx, KP_PREVIEW_NONE, kp_rect_empty(), FALSE);
   shape_commit(t, ctx, "Line", KP_PREVIEW_LINE);
@@ -801,8 +902,9 @@ spray_end(KpTool *t, KpToolContext *ctx, int x, int y)
 /* ------------------------------------------------------------ polygon
  *
  * kpPolygonTool: click to drop a vertex, the rubber band follows the cursor
- * from the last one, Return (or clicking back on the first vertex) closes the
- * shape, Backspace drops the last vertex, Escape throws it away. That needs
+ * from the last one, and a click of the other mouse button (KolourPaint's
+ * way), Return, or clicking back on the first vertex closes the shape.
+ * Backspace drops the last vertex, Escape throws it away. That needs
  * keyboard input, which is why KpTool has key()/cancel() and the canvas
  * forwards presses to the active tool.
  */
@@ -896,10 +998,33 @@ polygon_commit(KpTool *t, KpToolContext *ctx)
   polygon_clear(t, ctx);
 }
 
+/* The current segment's free end, angle-clamped from the last fixed
+ * vertex when Shift/Ctrl is held. */
+static KpPoint
+poly_segment_end(KpTool *t, KpToolContext *ctx, int x, int y)
+{
+  KpPolygon *poly = t->stroke;
+  if (!poly || poly->pts->len == 0)
+    return (KpPoint){ x, y };
+  KpPoint last = g_array_index(poly->pts, KpPoint, poly->pts->len - 1);
+  return clamp_segment_point(ctx, last.x, last.y, x, y);
+}
+
 static void
 poly_begin(KpTool *t, KpToolContext *ctx, int x, int y, guint button)
 {
-  t->button = button;
+  /* KolourPaint finishes a polygon with a click of the other mouse button
+   * (kpToolPolygonalBase::beginDraw(): "Clicking the other mouse button?
+   * Finish shape."). That press arrives here, between segments, with the
+   * vertices fixed - so it commits them instead of dropping another one.
+   * The originating button is remembered from the first press; it used to
+   * be overwritten by every press, which made the comparison (and the
+   * outline color) follow whichever button came last. */
+  if (t->stroke && button != t->button) {
+    polygon_commit(t, ctx);
+    return;
+  }
+
   t->cur_x = x;
   t->cur_y = y;
 
@@ -909,8 +1034,12 @@ poly_begin(KpTool *t, KpToolContext *ctx, int x, int y, guint button)
     poly->shown = g_array_new(FALSE, FALSE, sizeof(KpPoint));
     t->stroke = poly;
     t->dragging = TRUE;
+    t->button = button;
     KpPoint first = { x, y };
     g_array_append_val(poly->pts, first);
+  } else {
+    KpPoint p = poly_segment_end(t, ctx, x, y);
+    t->cur_x = p.x; t->cur_y = p.y;
   }
 
   polygon_preview(t, ctx);
@@ -919,7 +1048,8 @@ poly_begin(KpTool *t, KpToolContext *ctx, int x, int y, guint button)
 static void
 poly_update(KpTool *t, KpToolContext *ctx, int x, int y)
 {
-  t->cur_x = x; t->cur_y = y;
+  KpPoint p = poly_segment_end(t, ctx, x, y);
+  t->cur_x = p.x; t->cur_y = p.y;
   polygon_preview(t, ctx);
 }
 
@@ -930,16 +1060,22 @@ poly_end(KpTool *t, KpToolContext *ctx, int x, int y)
   if (!poly)
     return;
 
-  t->cur_x = x; t->cur_y = y;
+  KpPoint p = poly_segment_end(t, ctx, x, y);
+  t->cur_x = p.x; t->cur_y = p.y;
 
   KpPoint first = g_array_index(poly->pts, KpPoint, 0);
-  if (poly->pts->len >= 3 && x == first.x && y == first.y) {
+  if (poly->pts->len >= 3 && p.x == first.x && p.y == first.y) {
     polygon_commit(t, ctx);        /* clicking the first vertex closes the shape */
     return;
   }
 
-  KpPoint p = { x, y };
-  g_array_append_val(poly->pts, p);
+  /* A click (press and release on the spot) must not duplicate the vertex
+   * the press already fixed: poly_begin() appended the first point, and
+   * the release used to append it again, leaving a zero-length first
+   * segment that Backspace then had to eat through. */
+  KpPoint last = g_array_index(poly->pts, KpPoint, poly->pts->len - 1);
+  if (p.x != last.x || p.y != last.y)
+    g_array_append_val(poly->pts, p);
   polygon_preview(t, ctx);
 }
 

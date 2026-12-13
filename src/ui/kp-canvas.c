@@ -3,7 +3,7 @@
 #include <math.h>
 
 enum { SIGNAL_CURSOR_MOVED, SIGNAL_MODIFIED, SIGNAL_SELECTION_CHANGED,
-       SIGNAL_PREVIEW_CHANGED, N_SIGNALS };
+       SIGNAL_PREVIEW_CHANGED, SIGNAL_COLOR_PICKED, N_SIGNALS };
 static guint signals[N_SIGNALS];
 
 struct _KpCanvas {
@@ -143,19 +143,39 @@ draw_preview(cairo_t *cr, KpCanvas *canvas)
     return;
   }
 
-  KpColor c = (canvas->tool && canvas->tool->dragging && canvas->tool->button == 3)
+  /* The rubber band is the figure itself, drawn exactly as the commit at
+   * mouse-up will draw it - KolourPaint's updateShape() renders the real
+   * shape function into a temp image at the real line width, so what you
+   * drag is what you get. A dashed 1px hairline at 85% opacity (the old
+   * preview here) showed neither the width, the fill, nor the color the
+   * stroke lands with, and only the selection band keeps the stipple. */
+  KpColor c = (canvas->tool && canvas->tool->button == 3)
                 ? canvas->ctx.secondary : canvas->ctx.primary;
-  cairo_set_line_width(cr, 1.0 / canvas->zoom);
-  cairo_set_source_rgba(cr, c.r / 255.0, c.g / 255.0, c.b / 255.0, 0.85);
+  int t = MAX(1, canvas->ctx.brush_width);
 
-  const double dashes[] = { 4.0 / canvas->zoom, 3.0 / canvas->zoom };
-  cairo_set_dash(cr, dashes, 2, 0);
+  cairo_set_line_width(cr, t);
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+  cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+  cairo_set_dash(cr, NULL, 0, 0);
+  cairo_set_source_rgba(cr, c.r / 255.0, c.g / 255.0, c.b / 255.0, c.a / 255.0);
 
+  /* Mirror kp_image_draw_*() path for path, so the preview and the commit
+   * rasterise identically: a filled rectangle or ellipse is a fill with no
+   * outline on top of it, an unfilled one is the outline inset by half the
+   * width, a filled polygon is filled and outlined. */
   switch (canvas->preview_kind) {
-  case KP_PREVIEW_LINE:
-    cairo_move_to(cr, r.x + 0.5, r.y + 0.5);
-    cairo_line_to(cr, r.x + r.w - 0.5, r.y + r.h - 0.5);
+  case KP_PREVIEW_LINE: {
+    /* The endpoints themselves, not the normalized rect's corners: the
+     * rect of a (10,50)->(50,10) drag is the other diagonal. */
+    int x0 = canvas->tool ? canvas->tool->start_x : r.x;
+    int y0 = canvas->tool ? canvas->tool->start_y : r.y;
+    int x1 = canvas->tool ? canvas->tool->cur_x : r.x + r.w - 1;
+    int y1 = canvas->tool ? canvas->tool->cur_y : r.y + r.h - 1;
+    cairo_move_to(cr, x0 + 0.5, y0 + 0.5);
+    cairo_line_to(cr, x1 + 0.5, y1 + 0.5);
+    cairo_stroke(cr);
     break;
+  }
   case KP_PREVIEW_POLYGON: {
     const KpPoint *pts = canvas->ctx.preview_poly;
     int n = canvas->ctx.n_preview_poly;
@@ -164,8 +184,14 @@ draw_preview(cairo_t *cr, KpCanvas *canvas)
     cairo_move_to(cr, pts[0].x + 0.5, pts[0].y + 0.5);
     for (int i = 1; i < n; i++)
       cairo_line_to(cr, pts[i].x + 0.5, pts[i].y + 0.5);
-    if (n >= 3)
+    if (n >= 3) {
       cairo_close_path(cr);
+      if (canvas->preview_fill) {
+        cairo_set_fill_rule(cr, CAIRO_FILL_RULE_WINDING);
+        cairo_fill_preserve(cr);
+      }
+    }
+    cairo_stroke(cr);
     break;
   }
   case KP_PREVIEW_ELLIPSE:
@@ -174,17 +200,20 @@ draw_preview(cairo_t *cr, KpCanvas *canvas)
     cairo_scale(cr, r.w / 2.0, r.h / 2.0);
     cairo_arc(cr, 0, 0, 1.0, 0, 2.0 * G_PI);
     cairo_restore(cr);
+    if (canvas->preview_fill)
+      cairo_fill(cr);
+    else
+      cairo_stroke(cr);
     break;
-  default:
-    cairo_rectangle(cr, r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1);
+  default:   /* KP_PREVIEW_RECT */
+    if (canvas->preview_fill) {
+      cairo_rectangle(cr, r.x, r.y, r.w, r.h);
+      cairo_fill(cr);
+    } else {
+      cairo_rectangle(cr, r.x + t / 2.0, r.y + t / 2.0, MAX(1, r.w - t), MAX(1, r.h - t));
+      cairo_stroke(cr);
+    }
   }
-
-  if (canvas->preview_fill) {
-    cairo_set_fill_rule(cr, CAIRO_FILL_RULE_WINDING);
-    cairo_fill_preserve(cr);
-  }
-  cairo_stroke(cr);
-  cairo_set_dash(cr, NULL, 0, 0);
 }
 
 static void
@@ -383,6 +412,18 @@ ctx_selection_changed(KpToolContext *ctx)
   g_signal_emit(canvas, signals[SIGNAL_SELECTION_CHANGED], 0);
 }
 
+/* The picker has already written the color into ctx->primary/secondary;
+ * all that is left is telling the window, whose color boxes are the only
+ * place that color is shown. Without this the context changes under the
+ * buttons and the next stroke paints a color the palette still denies. */
+static void
+ctx_picked(KpToolContext *ctx, KpColor c)
+{
+  (void) c;
+  KpCanvas *canvas = KP_CANVAS(ctx->user_data);
+  g_signal_emit(canvas, signals[SIGNAL_COLOR_PICKED], 0);
+}
+
 gboolean
 kp_canvas_key(KpCanvas *canvas, guint keyval, const char *utf8)
 {
@@ -554,11 +595,33 @@ kp_canvas_motion(KpCanvas *canvas, double wx, double wy)
     set_cursor(canvas, canvas->tool->cursor(canvas->tool, &canvas->ctx, ix, iy));
 }
 
+/* Shift/Ctrl as of this event, into the context the tools constrain by.
+ * Motion events carry the state too, so pressing or releasing Shift
+ * mid-drag takes effect on the next move - which is the next preview. */
+static void
+sync_modifiers(KpCanvas *canvas, GtkEventController *controller)
+{
+  GdkModifierType state =
+    gtk_event_controller_get_current_event_state(controller);
+  canvas->ctx.shift_pressed   = (state & GDK_SHIFT_MASK) != 0;
+  canvas->ctx.control_pressed = (state & GDK_CONTROL_MASK) != 0;
+}
+
+void
+kp_canvas_set_modifiers(KpCanvas *canvas, gboolean shift, gboolean control)
+{
+  g_return_if_fail(KP_IS_CANVAS(canvas));
+  canvas->ctx.shift_pressed = shift;
+  canvas->ctx.control_pressed = control;
+}
+
 static void
 on_pressed(GtkGestureClick *press, gint n_press, double x, double y, gpointer user_data)
 {
   (void) n_press;
-  kp_canvas_press(KP_CANVAS(user_data), x, y,
+  KpCanvas *canvas = KP_CANVAS(user_data);
+  sync_modifiers(canvas, GTK_EVENT_CONTROLLER(press));
+  kp_canvas_press(canvas, x, y,
                   gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(press)));
 }
 
@@ -592,6 +655,7 @@ on_motion(GtkEventControllerMotion *motion, double x, double y, gpointer user_da
 
   canvas->pointer_x = x;
   canvas->pointer_y = y;
+  sync_modifiers(canvas, GTK_EVENT_CONTROLLER(motion));
   kp_canvas_motion(canvas, x, y);
 }
 
@@ -659,6 +723,9 @@ kp_canvas_class_init(KpCanvasClass *klass)
   signals[SIGNAL_PREVIEW_CHANGED] =
     g_signal_new("preview-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
                  NULL, NULL, NULL, G_TYPE_NONE, 0);
+  signals[SIGNAL_COLOR_PICKED] =
+    g_signal_new("color-picked", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
+                 NULL, NULL, NULL, G_TYPE_NONE, 0);
 }
 
 static void
@@ -678,6 +745,7 @@ kp_canvas_init(KpCanvas *canvas)
   canvas->ctx.preview = ctx_preview;
   canvas->ctx.changed = ctx_changed;
   canvas->ctx.selection_changed = ctx_selection_changed;
+  canvas->ctx.picked = ctx_picked;
   canvas->ctx.merge_floating = ctx_merge_floating;
   canvas->ctx.similarity = 0;
   canvas->ctx.brush_width = 3;

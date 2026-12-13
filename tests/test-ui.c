@@ -1292,6 +1292,195 @@ test_polygon_tool(void)
 }
 
 
+/* KolourPaint finishes a polygon with a click of the other mouse button,
+ * not only with Return or an exact hit on the first vertex - the two ways
+ * that used to be the only ones here, so a right-click just dropped
+ * another vertex and the shape could never be closed by mouse. */
+static void
+test_polygon_finish_other_button(void)
+{
+  KpImage *img = kp_image_new(200, 150);
+  KpCanvas *c = make_canvas(img, "polygon");
+  kp_canvas_get_context(c)->fill_shapes = TRUE;
+
+  kp_canvas_press(c, 20, 20, 1);   kp_canvas_release(c, 20, 20);
+  kp_canvas_press(c, 120, 20, 1);  kp_canvas_release(c, 120, 20);
+  kp_canvas_press(c, 70, 100, 1);  kp_canvas_release(c, 70, 100);
+  g_assert_cmpuint(kp_history_undo_depth(hist), ==, 0);
+
+  /* right-click anywhere finishes it, as a line with the secondary color
+   * would start a new shape - here it must not add a vertex */
+  kp_canvas_press(c, 70, 100, 3);  kp_canvas_release(c, 70, 100);
+  g_assert_cmpuint(kp_history_undo_depth(hist), ==, 1);
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 70, 40), kp_color_new(255, 0, 0, 255)));
+  g_assert_false(kp_canvas_key(c, GDK_KEY_Return, NULL));   /* nothing left open */
+
+  /* and clicking back on the first vertex still closes it */
+  kp_canvas_press(c, 20, 120, 1);  kp_canvas_release(c, 20, 120);
+  kp_canvas_press(c, 80, 120, 1);  kp_canvas_release(c, 80, 120);
+  kp_canvas_press(c, 50, 140, 1);  kp_canvas_release(c, 50, 140);
+  kp_canvas_press(c, 20, 120, 1);  kp_canvas_release(c, 20, 120);
+  g_assert_cmpuint(kp_history_undo_depth(hist), ==, 2);
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 50, 126), kp_color_new(255, 0, 0, 255)));
+
+  g_object_unref(c);
+  kp_image_free(img);
+}
+
+/* Shift squeezes a rectangle/ellipse to a square/circle anchored at the
+ * drag start (kpToolRectangularBase::applyModifiers), Ctrl centres it on
+ * the start, and Shift clamps a line to 0/45/90 degrees
+ * (kpToolPolygonalBase::applyModifiers) - in the preview and, because the
+ * same helpers run at mouse-up, in the pixels that land. */
+static void
+test_shift_constraints(void)
+{
+  /* rectangle: a wide drag becomes a square on the smaller side */
+  KpImage *img = kp_image_new(200, 150);
+  KpCanvas *c = make_canvas(img, "rect");
+  kp_canvas_get_context(c)->fill_shapes = TRUE;
+  kp_canvas_set_modifiers(c, TRUE, FALSE);
+  kp_canvas_press(c, 20, 20, 1);
+  kp_canvas_motion(c, 100, 60);
+  kp_canvas_release(c, 100, 60);
+  kp_canvas_set_modifiers(c, FALSE, FALSE);
+  g_assert_cmpuint(kp_image_get_color(img, 50, 50).r, ==, 255);
+  g_assert_cmpuint(kp_image_get_color(img, 80, 40).a, ==, 0);   /* past the square */
+  g_assert_cmpuint(kp_image_get_color(img, 30, 65).a, ==, 0);
+  g_object_unref(c);
+  kp_image_free(img);
+
+  /* ellipse: same square bounding box, centred on the corner it grew to */
+  img = kp_image_new(200, 150);
+  c = make_canvas(img, "ellipse");
+  kp_canvas_get_context(c)->fill_shapes = TRUE;
+  kp_canvas_set_modifiers(c, TRUE, FALSE);
+  kp_canvas_press(c, 20, 90, 1);
+  kp_canvas_motion(c, 100, 120);
+  kp_canvas_release(c, 100, 120);
+  kp_canvas_set_modifiers(c, FALSE, FALSE);
+  g_assert_cmpuint(kp_image_get_color(img, 35, 105).r, ==, 255);
+  g_assert_cmpuint(kp_image_get_color(img, 90, 105).a, ==, 0);
+  g_object_unref(c);
+  kp_image_free(img);
+
+  /* Ctrl: centred on the start point, so a (50,50)->(80,70) drag covers
+   * (20,30)-(80,70) instead of (50,50)-(80,70) */
+  img = kp_image_new(200, 150);
+  c = make_canvas(img, "rect");
+  kp_canvas_get_context(c)->fill_shapes = TRUE;
+  kp_canvas_set_modifiers(c, FALSE, TRUE);
+  kp_canvas_press(c, 50, 50, 1);
+  kp_canvas_motion(c, 80, 70);
+  kp_canvas_release(c, 80, 70);
+  kp_canvas_set_modifiers(c, FALSE, FALSE);
+  g_assert_cmpuint(kp_image_get_color(img, 25, 35).r, ==, 255);
+  g_assert_cmpuint(kp_image_get_color(img, 85, 50).a, ==, 0);
+  g_object_unref(c);
+  kp_image_free(img);
+
+  /* line: Shift snaps (10,10)->(100,60) to 45 degrees at the same
+   * distance, ending at (83,83), and a shallow drag snaps horizontal */
+  img = kp_image_new(200, 150);
+  c = make_canvas(img, "line");
+  kp_canvas_set_modifiers(c, TRUE, FALSE);
+  kp_canvas_press(c, 10, 10, 1);
+  kp_canvas_motion(c, 100, 60);
+  kp_canvas_release(c, 100, 60);
+  g_assert_cmpuint(kp_image_get_color(img, 70, 70).r, ==, 255);
+  g_assert_cmpuint(kp_image_get_color(img, 90, 54).a, ==, 0);   /* the unclamped line */
+  kp_canvas_press(c, 10, 120, 1);
+  kp_canvas_motion(c, 100, 135);
+  kp_canvas_release(c, 100, 135);
+  kp_canvas_set_modifiers(c, FALSE, FALSE);
+  g_assert_cmpuint(kp_image_get_color(img, 90, 120).r, ==, 255);
+  g_assert_cmpuint(kp_image_get_color(img, 90, 135).a, ==, 0);
+  g_object_unref(c);
+  kp_image_free(img);
+
+  /* polygon segment: Shift clamps the first segment to 45 degrees, so
+   * (20,20)->(100,60) lands on (83,83); (60,50) is inside that triangle
+   * and outside the unclamped one. Right-click then finishes it. */
+  img = kp_image_new(200, 150);
+  c = make_canvas(img, "polygon");
+  kp_canvas_get_context(c)->fill_shapes = TRUE;
+  kp_canvas_set_modifiers(c, TRUE, FALSE);
+  kp_canvas_press(c, 20, 20, 1);   kp_canvas_release(c, 20, 20);
+  kp_canvas_press(c, 100, 60, 1);  kp_canvas_release(c, 100, 60);
+  kp_canvas_set_modifiers(c, FALSE, FALSE);
+  kp_canvas_press(c, 110, 20, 1);  kp_canvas_release(c, 110, 20);
+  kp_canvas_press(c, 110, 20, 3);  kp_canvas_release(c, 110, 20);
+  g_assert_cmpuint(kp_history_undo_depth(hist), ==, 1);
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 60, 50), kp_color_new(255, 0, 0, 255)));
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 71, 41), kp_color_new(255, 0, 0, 255)));
+  g_object_unref(c);
+  kp_image_free(img);
+}
+
+/* The rubber band is the figure: solid, at the brush width, in the color
+ * and fill the commit will use (rendered, not just modelled). The old
+ * preview was a dashed 1px line at 85% opacity, and for a line it joined
+ * the normalized rect's corners - the wrong diagonal on an up-drag. */
+static void
+test_shape_preview_matches_commit(void)
+{
+  KpImage *img = kp_image_new(200, 150);
+  KpCanvas *c = make_canvas(img, "rect");
+  kp_canvas_get_context(c)->fill_shapes = FALSE;
+
+  kp_canvas_press(c, 20, 20, 1);
+  kp_canvas_motion(c, 100, 80);
+
+  cairo_surface_t *shot = kp_canvas_render(c, 200, 150);
+  cairo_surface_flush(shot);
+  int r, g, b;
+  argb_pixel(shot, 60, 21, &r, &g, &b);          /* on the top edge, width 3 */
+  g_assert_cmpint(r, ==, 255);
+  g_assert_cmpint(g, ==, 0);
+  g_assert_cmpint(b, ==, 0);
+  argb_pixel(shot, 60, 50, &r, &g, &b);          /* interior: checkerboard, untouched */
+  g_assert_cmpint(r, ==, g);
+  g_assert_cmpint(g, ==, b);
+  cairo_surface_destroy(shot);
+
+  kp_canvas_release(c, 100, 80);
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 60, 21), kp_color_new(255, 0, 0, 255)));
+
+  /* filled: the preview interior is already solid primary, not an
+   * 85%-opacity wash over the checkerboard */
+  kp_canvas_get_context(c)->fill_shapes = TRUE;
+  kp_canvas_press(c, 120, 20, 1);
+  kp_canvas_motion(c, 170, 70);
+  shot = kp_canvas_render(c, 200, 150);
+  cairo_surface_flush(shot);
+  argb_pixel(shot, 145, 45, &r, &g, &b);
+  g_assert_cmpint(r, ==, 255);
+  g_assert_cmpint(g, ==, 0);
+  g_assert_cmpint(b, ==, 0);
+  cairo_surface_destroy(shot);
+  kp_canvas_release(c, 170, 70);
+
+  /* line up-and-to-the-right: the preview follows (10,130)->(60,90), not
+   * the rect's (10,90)->(60,130) diagonal */
+  kp_canvas_set_tool(c, kp_tool_find("line"));
+  kp_canvas_press(c, 10, 130, 1);
+  kp_canvas_motion(c, 60, 90);
+  shot = kp_canvas_render(c, 200, 150);
+  cairo_surface_flush(shot);
+  argb_pixel(shot, 35, 110, &r, &g, &b);
+  g_assert_cmpint(r, ==, 255);
+  g_assert_cmpint(g, ==, 0);
+  argb_pixel(shot, 10, 90, &r, &g, &b);          /* the wrong diagonal's corner */
+  g_assert_cmpint(r, ==, g);
+  cairo_surface_destroy(shot);
+  kp_canvas_release(c, 60, 90);
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 35, 110), kp_color_new(255, 0, 0, 255)));
+  g_assert_cmpuint(kp_image_get_color(img, 10, 90).a, ==, 0);
+
+  g_object_unref(c);
+  kp_image_free(img);
+}
+
 /* New / Open stop dead at the unsaved-changes prompt, and only the prompt's
  * answer decides whether the document is thrown away. */
 static void
@@ -1436,6 +1625,72 @@ test_color_buttons(void)
   kp_canvas_release(canvas, 5, 5);
   KpImage *img = kp_document_image(kp_window_get_document(win));
   g_assert_cmpuint(kp_image_get_color(img, 5, 5).r, ==, 255);
+
+  g_ptr_array_free(buttons, TRUE);
+  gtk_window_destroy(GTK_WINDOW(win));
+  g_object_unref(app);
+}
+
+/* The picker writes the tool context directly, so its color has to be
+ * pushed back into the primary/secondary buttons or the boxes keep
+ * showing the old colors while the tools paint with the picked one.
+ * Left button picks primary, right button secondary. */
+static void
+test_picker_updates_color_buttons(void)
+{
+  g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL);
+
+  AdwApplication *app = adw_application_new("org.gmaleksand.kpaint.test.pickerbuttons", G_APPLICATION_NON_UNIQUE);
+  g_application_register(G_APPLICATION(app), NULL, NULL);
+
+  KpWindow *win = KP_WINDOW(kp_window_new(app));
+  gtk_window_set_default_size(GTK_WINDOW(win), 1100, 760);
+  gtk_window_present(GTK_WINDOW(win));
+  pump(200);
+
+  GPtrArray *buttons = g_ptr_array_new();
+  collect_color_buttons(GTK_WIDGET(win), buttons);
+  g_assert_cmpuint(buttons->len, ==, 2);
+
+  GtkWidget *primary = NULL, *secondary = NULL;
+  for (guint i = 0; i < buttons->len; i++) {
+    GtkWidget *b = g_ptr_array_index(buttons, i);
+    const GdkRGBA *rgba = gtk_color_dialog_button_get_rgba(GTK_COLOR_DIALOG_BUTTON(b));
+    if (rgba->red < 0.5)
+      primary = b;          /* starts black */
+    else
+      secondary = b;        /* starts white */
+  }
+  g_assert_nonnull(primary);
+  g_assert_nonnull(secondary);
+
+  KpCanvas *canvas = kp_window_get_canvas(win);
+  KpImage *img = kp_document_image(kp_window_get_document(win));
+  kp_image_fill_rect(img, (KpRect){ 10, 10, 20, 20 }, kp_color_new(0, 200, 0, 255));
+  kp_image_fill_rect(img, (KpRect){ 40, 10, 20, 20 }, kp_color_new(200, 0, 200, 255));
+  kp_canvas_set_tool(canvas, kp_tool_find("picker"));
+
+  kp_canvas_press(canvas, 15, 15, 1);
+  kp_canvas_release(canvas, 15, 15);
+  pump(50);
+
+  const GdkRGBA *p = gtk_color_dialog_button_get_rgba(GTK_COLOR_DIALOG_BUTTON(primary));
+  const GdkRGBA *s = gtk_color_dialog_button_get_rgba(GTK_COLOR_DIALOG_BUTTON(secondary));
+  g_assert_cmpfloat(p->green, >, 0.7);
+  g_assert_cmpfloat(p->red, <, 0.1);
+  g_assert_cmpfloat(s->red, >, 0.9);            /* secondary untouched */
+  g_assert_cmpuint(kp_canvas_get_context(canvas)->primary.g, ==, 200);
+
+  kp_canvas_press(canvas, 45, 15, 3);
+  kp_canvas_release(canvas, 45, 15);
+  pump(50);
+
+  p = gtk_color_dialog_button_get_rgba(GTK_COLOR_DIALOG_BUTTON(primary));
+  s = gtk_color_dialog_button_get_rgba(GTK_COLOR_DIALOG_BUTTON(secondary));
+  g_assert_cmpfloat(s->red, >, 0.7);
+  g_assert_cmpfloat(s->blue, >, 0.7);
+  g_assert_cmpfloat(p->green, >, 0.7);          /* primary untouched */
+  g_assert_cmpuint(kp_canvas_get_context(canvas)->secondary.r, ==, 200);
 
   g_ptr_array_free(buttons, TRUE);
   gtk_window_destroy(GTK_WINDOW(win));
@@ -2422,6 +2677,9 @@ main(int argc, char **argv)
   g_test_add_func("/ui/rect/click", test_rect_click);
   g_test_add_func("/ui/pen/undo", test_pen_drag_and_undo);
   g_test_add_func("/ui/polygon", test_polygon_tool);
+  g_test_add_func("/ui/polygon/finish-other-button", test_polygon_finish_other_button);
+  g_test_add_func("/ui/shift-constraints", test_shift_constraints);
+  g_test_add_func("/ui/shape-preview", test_shape_preview_matches_commit);
   g_test_add_func("/ui/select/drag-trace", test_select_drag_leaves_no_trace);
   g_test_add_func("/ui/unsaved-changes", test_unsaved_changes);
   g_test_add_func("/ui/zoomed-coordinates", test_zoomed_coordinates);
@@ -2447,6 +2705,7 @@ main(int argc, char **argv)
   g_test_add_func("/ui/effects", test_effects);
   g_test_add_func("/ui/effects-dialog", test_effects_dialog);
   g_test_add_func("/ui/color-buttons", test_color_buttons);
+  g_test_add_func("/ui/picker/color-buttons", test_picker_updates_color_buttons);
   g_test_add_func("/ui/text", test_text_tool);
   g_test_add_func("/ui/options", test_options_drive_the_tool);
   g_test_add_func("/ui/paste/fallback", test_paste_falls_back_to_our_own_copy);

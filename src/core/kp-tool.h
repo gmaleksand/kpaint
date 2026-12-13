@@ -41,6 +41,16 @@ struct _KpToolContext {
   int     brush_width;   /* pixels */
   gboolean fill_shapes;
 
+  /* Keyboard modifiers at the last pointer event - KolourPaint's
+   * kpTool::shiftPressed()/controlPressed(). Shift constrains a rectangle
+   * or ellipse to a square or circle and a line (or polygon segment) to
+   * 0/45/90 degrees; Ctrl draws centred on the start point and constrains
+   * a line to 0/30/60/90 degrees. The canvas updates these from the
+   * gesture/motion event state; kp_canvas_set_modifiers() does the same
+   * for callers that drive the canvas without a pointer. */
+  gboolean shift_pressed;
+  gboolean control_pressed;
+
   /* Text tool options - KolourPaint's font family/size selectors, which only
    * show while the text tool is the active one. */
   char   *text_family;

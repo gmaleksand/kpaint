@@ -1759,6 +1759,27 @@ on_primary_color_changed(GObject *button, GParamSpec *pspec, gpointer user_data)
     kp_canvas_get_context(self->canvas)->primary = rgba_to_color(rgba);
 }
 
+/* The picker writes the context directly, bypassing the buttons - so the
+ * buttons are told here, or they keep showing the previous color while
+ * every tool paints with the picked one. Setting a button re-enters
+ * on_primary/secondary_color_changed with the same color, which is
+ * harmless. Both are synced: the signal carries no button, and the
+ * unchanged one simply rewrites itself. */
+static void
+on_color_picked(KpCanvas *canvas, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) canvas;
+  if (!self->primary_button || !self->secondary_button)
+    return;
+
+  KpToolContext *ctx = kp_canvas_get_context(self->canvas);
+  GdkRGBA primary = color_to_rgba(ctx->primary);
+  GdkRGBA secondary = color_to_rgba(ctx->secondary);
+  gtk_color_dialog_button_set_rgba(GTK_COLOR_DIALOG_BUTTON(self->primary_button), &primary);
+  gtk_color_dialog_button_set_rgba(GTK_COLOR_DIALOG_BUTTON(self->secondary_button), &secondary);
+}
+
 static void
 on_secondary_color_changed(GObject *button, GParamSpec *pspec, gpointer user_data)
 {
@@ -2249,6 +2270,7 @@ kp_window_init(KpWindow *self)
   g_signal_connect(self->canvas, "cursor-moved", G_CALLBACK(on_cursor_moved), self);
   g_signal_connect(self->canvas, "selection-changed", G_CALLBACK(on_selection_changed), self);
   g_signal_connect(self->canvas, "preview-changed", G_CALLBACK(on_preview_changed), self);
+  g_signal_connect(self->canvas, "color-picked", G_CALLBACK(on_color_picked), self);
 
   /* The polygon tool needs Enter / Backspace / Escape mid-shape. The canvas is
    * not focusable (the tools are driven by the pointer), so the window listens
