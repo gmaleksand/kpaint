@@ -4,7 +4,7 @@
 
 enum { SIGNAL_CURSOR_MOVED, SIGNAL_MODIFIED, SIGNAL_SELECTION_CHANGED,
        SIGNAL_PREVIEW_CHANGED, SIGNAL_COLOR_PICKED,
-       SIGNAL_SELECTION_CONTEXT_MENU, N_SIGNALS };
+       SIGNAL_SELECTION_CONTEXT_MENU, SIGNAL_CANVAS_RESIZED, N_SIGNALS };
 static guint signals[N_SIGNALS];
 
 struct _KpCanvas {
@@ -45,8 +45,31 @@ struct _KpCanvas {
   GtkEventController  *scroll_controller;
 
   /* a touch drag is in progress, fed by the drag gesture: the click
-   * gesture's release for the same contact must not also end the stroke */
+   * gesture's release for the same contact must not also end the stroke.
+   * touch_active covers the wider window from finger-down to finger-up:
+   * when the drag gesture claims the sequence the click gesture is
+   * cancelled, and that cancel must not end the stroke either - doing
+   * so lifted the selection, punched its hole, and left the rest of the
+   * drag pressing on bare canvas (see on_cancelled). */
   gboolean             touch_dragging;
+  gboolean             touch_active;
+
+  /* a canvas-edge handle drag: which sides move, where it grabbed, and
+   * the bounds it currently proposes (offset of the new top-left in old
+   * image coordinates, plus the new size). The image itself only
+   * changes on release, through the canvas-resized signal. A press on a
+   * handle is only pending until the pointer actually drags: a plain
+   * tap there is replayed to the tool, so drawing into a corner still
+   * works - the handle only takes the gesture once it moves. */
+  gboolean             resize_active;
+  gboolean             resize_pending;
+  gboolean             resize_bypass;
+  guint                resize_button;
+  double               resize_start_wx, resize_start_wy;
+  int                  resize_handle;
+  int                  resize_start_x, resize_start_y;
+  int                  resize_start_w, resize_start_h;
+  int                  resize_ox, resize_oy, resize_w, resize_h;
 };
 
 G_DEFINE_TYPE(KpCanvas, kp_canvas, GTK_TYPE_DRAWING_AREA)
@@ -85,17 +108,22 @@ draw_checkerboard(cairo_t *cr, int w, int h)
   cairo_fill(cr);
 }
 
-/* The border sits on the selection's own edge pixels - kpPixmapFX draws
- * drawRect(x, y, w - 1, h - 1) - so it never marks a pixel that is not part of
- * the selection. Half a pixel over is what puts it there: a stroke is centered
- * on its path, and the pixel-center test cairo applies with antialiasing off
- * otherwise lands on the pixel to the left and above, i.e. outside. */
+/* The border frames the selection's own pixels: the left line is on the
+ * left side of the leftmost pixels, the right line on the right side of
+ * the rightmost ones, and likewise top and bottom. The path is the
+ * rect's true boundary inset by half the line width, so the one-device-
+ * pixel stroke lands flush inside each side at every zoom - never
+ * through the edge pixels' centres, and never on a pixel outside the
+ * selection. (Running the path through the centres puts the line in
+ * the middle of the edge pixels instead; insetting by a fixed half
+ * image pixel, as it used to, only aligns at 100%.) */
 static void
 stipple_rect_path(KpCanvas *canvas, cairo_t *cr, KpRect r)
 {
+  double lw = 1.0 / canvas->zoom;
   cairo_new_path(cr);
-  cairo_rectangle(cr, r.x + 0.5 / canvas->zoom, r.y + 0.5 / canvas->zoom,
-                  MAX(r.w - 1, 1), MAX(r.h - 1, 1));
+  cairo_rectangle(cr, r.x + lw / 2.0, r.y + lw / 2.0,
+                  MAX(r.w - lw, 0.0), MAX(r.h - lw, 0.0));
 }
 
 /* Marching ants, straight out of KolourPaint's kpPixmapFX::drawStippleRect():
@@ -243,6 +271,87 @@ draw_preview(cairo_t *cr, KpCanvas *canvas)
   }
 }
 
+/* ------------------------------------------------------ canvas handles
+ *
+ * Eight grab squares on the image's own edges, made from the selection
+ * handle geometry for the full-image rect. Dragging one proposes new
+ * canvas bounds (previewed as a stipple rect in old-image coordinates);
+ * the image changes only on release, via the canvas-resized signal, so
+ * the drag is one undo step in the window and Escape can cancel it.
+ * Selection handles win where the two sets overlap. */
+static KpRect
+canvas_full_rect(KpCanvas *canvas)
+{
+  return (KpRect){ 0, 0, kp_image_width(canvas->image), kp_image_height(canvas->image) };
+}
+
+static int
+canvas_handle_at(KpCanvas *canvas, int ix, int iy)
+{
+  if (!canvas->image)
+    return KP_HANDLE_NONE;
+  return kp_selection_handle_at(canvas_full_rect(canvas), canvas->zoom, ix, iy);
+}
+
+static const char *
+canvas_handle_cursor_name(int handle)
+{
+  if ((handle & (KP_HANDLE_TOP | KP_HANDLE_BOTTOM)) &&
+      (handle & (KP_HANDLE_LEFT | KP_HANDLE_RIGHT)))
+    return ((handle & KP_HANDLE_TOP) != 0) == ((handle & KP_HANDLE_LEFT) != 0)
+             ? "nwse-resize" : "nesw-resize";
+  if (handle & (KP_HANDLE_TOP | KP_HANDLE_BOTTOM))
+    return "ns-resize";
+  return "ew-resize";
+}
+
+static void
+canvas_resize_propose(KpCanvas *canvas, int ix, int iy)
+{
+  int dx = ix - canvas->resize_start_x;
+  int dy = iy - canvas->resize_start_y;
+  int left = (canvas->resize_handle & KP_HANDLE_LEFT) ? dx : 0;
+  int right = (canvas->resize_handle & KP_HANDLE_RIGHT) ? dx : 0;
+  int top = (canvas->resize_handle & KP_HANDLE_TOP) ? dy : 0;
+  int bottom = (canvas->resize_handle & KP_HANDLE_BOTTOM) ? dy : 0;
+
+  /* the offset is where the old image lands in the new canvas:
+   * dragging the left edge left (dx negative) puts it at +|dx| */
+  canvas->resize_ox = -left;
+  canvas->resize_oy = -top;
+  canvas->resize_w = CLAMP(canvas->resize_start_w + right - left, 1, 8192);
+  canvas->resize_h = CLAMP(canvas->resize_start_h + bottom - top, 1, 8192);
+}
+
+static void
+draw_canvas_handles(KpCanvas *canvas, cairo_t *cr)
+{
+  if (!canvas->image)
+    return;
+
+  if (canvas->resize_active)
+    draw_stipple_rect(canvas, cr, (KpRect){ canvas->resize_ox, canvas->resize_oy,
+                                            canvas->resize_w, canvas->resize_h });
+
+  KpRect handles[8];
+  if (!kp_selection_handles_drawn(canvas_full_rect(canvas), canvas->zoom, handles))
+    return;
+
+  cairo_save(cr);
+  cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
+  cairo_set_line_width(cr, 1.0 / canvas->zoom);
+  for (int i = 0; i < 8; i++) {
+    cairo_rectangle(cr, handles[i].x + 0.5,
+                    handles[i].y + 0.5,
+                    MAX(handles[i].w - 1, 1), MAX(handles[i].h - 1, 1));
+    cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);   /* white: not the selection's cyan */
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
+    cairo_stroke(cr);
+  }
+  cairo_restore(cr);
+}
+
 static void
 draw_selection(KpCanvas *canvas, cairo_t *cr)
 {
@@ -265,8 +374,8 @@ draw_selection(KpCanvas *canvas, cairo_t *cr)
   for (int i = 0; i < 8; i++) {
     /* The same half-pixel offset as the border, so the black outline sits on the
      * square's own outermost pixels instead of a pixel outside it. */
-    cairo_rectangle(cr, handles[i].x + 0.5 / canvas->zoom,
-                    handles[i].y + 0.5 / canvas->zoom,
+    cairo_rectangle(cr, handles[i].x + 0.5,
+                    handles[i].y + 0.5,
                     MAX(handles[i].w - 1, 1), MAX(handles[i].h - 1, 1));
     cairo_set_source_rgb(cr, 0.0, 1.0, 1.0);   /* Qt::cyan */
     cairo_fill_preserve(cr);
@@ -377,6 +486,7 @@ kp_canvas_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointe
 
   draw_preview(cr, canvas);
   draw_text_box(canvas, cr);
+  draw_canvas_handles(canvas, cr);
   draw_selection(canvas, cr);
   cairo_restore(cr);
 
@@ -455,6 +565,14 @@ gboolean
 kp_canvas_key(KpCanvas *canvas, guint keyval, const char *utf8)
 {
   g_return_val_if_fail(KP_IS_CANVAS(canvas), FALSE);
+
+  if ((canvas->resize_active || canvas->resize_pending) && keyval == GDK_KEY_Escape) {
+    canvas->resize_active = FALSE;
+    canvas->resize_pending = FALSE;
+    canvas->pointer_down = FALSE;
+    gtk_widget_queue_draw(GTK_WIDGET(canvas));
+    return TRUE;
+  }
 
   KpTool *tool = canvas->tool;
   if (!tool || !tool->key)
@@ -560,7 +678,48 @@ end_drag(KpCanvas *canvas, int ix, int iy)
 void
 kp_canvas_press(KpCanvas *canvas, double wx, double wy, guint button)
 {
-  int ix, iy;
+  int ix = (int) floor(wx / canvas->zoom);
+  int iy = (int) floor(wy / canvas->zoom);
+
+  /* A canvas-edge handle grabs before any tool sees the press, except
+   * where a selection handle already sits on the same square. The grab
+   * is pending until the pointer drags: releasing without moving
+   * replays the tap to the tool below (see kp_canvas_release). */
+  if (canvas->resize_bypass) {
+    canvas->resize_bypass = FALSE;
+  } else if (canvas->image && !canvas->pointer_down) {
+    /* a press on a selection handle, or inside a selection smaller
+     * than the whole canvas, belongs to the selection: the canvas
+     * handles only win on bare image. (A select-all selection leaves
+     * the corners to resize, same as no selection.) */
+    KpRect sel = canvas->ctx.selection;
+    KpRect full = canvas_full_rect(canvas);
+    gboolean inside_selection =
+      canvas->ctx.has_selection &&
+      ix >= sel.x && iy >= sel.y && ix < sel.x + sel.w && iy < sel.y + sel.h &&
+      !(sel.x == full.x && sel.y == full.y && sel.w == full.w && sel.h == full.h);
+    gboolean on_selection_handle =
+      canvas->ctx.has_selection &&
+      kp_selection_handle_at(sel, canvas->zoom, ix, iy) != KP_HANDLE_NONE;
+    int handle = (on_selection_handle || inside_selection)
+                   ? KP_HANDLE_NONE : canvas_handle_at(canvas, ix, iy);
+    if (handle != KP_HANDLE_NONE) {
+      canvas->resize_pending = TRUE;
+      canvas->resize_handle = handle;
+      canvas->resize_button = button;
+      canvas->resize_start_wx = wx;
+      canvas->resize_start_wy = wy;
+      canvas->resize_start_x = ix;
+      canvas->resize_start_y = iy;
+      canvas->resize_start_w = kp_image_width(canvas->image);
+      canvas->resize_start_h = kp_image_height(canvas->image);
+      canvas_resize_propose(canvas, ix, iy);
+      canvas->pointer_down = TRUE;
+      set_cursor(canvas, canvas_handle_cursor_name(handle));
+      return;
+    }
+  }
+
   if (!image_coords(canvas, wx, wy, &ix, &iy))
     return;
 
@@ -602,6 +761,35 @@ kp_canvas_press(KpCanvas *canvas, double wx, double wy, guint button)
 void
 kp_canvas_release(KpCanvas *canvas, double wx, double wy)
 {
+  if (canvas->resize_active) {
+    int ix = (int) floor(wx / canvas->zoom);
+    int iy = (int) floor(wy / canvas->zoom);
+    canvas_resize_propose(canvas, ix, iy);
+    canvas->resize_active = FALSE;
+    canvas->pointer_down = FALSE;
+    if (canvas->resize_ox != 0 || canvas->resize_oy != 0 ||
+        canvas->resize_w != canvas->resize_start_w ||
+        canvas->resize_h != canvas->resize_start_h)
+      g_signal_emit(canvas, signals[SIGNAL_CANVAS_RESIZED], 0,
+                    canvas->resize_ox, canvas->resize_oy,
+                    canvas->resize_w, canvas->resize_h);
+    gtk_widget_queue_draw(GTK_WIDGET(canvas));
+    return;
+  }
+
+  if (canvas->resize_pending) {
+    /* a tap on a handle: hand the press and release to the tool as if
+     * the handle were not there, so drawing into a corner still works */
+    double sx = canvas->resize_start_wx, sy = canvas->resize_start_wy;
+    guint button = canvas->resize_button;
+    canvas->resize_pending = FALSE;
+    canvas->pointer_down = FALSE;
+    canvas->resize_bypass = TRUE;
+    kp_canvas_press(canvas, sx, sy, button);
+    kp_canvas_release(canvas, sx, sy);
+    return;
+  }
+
   KpTool *tool = canvas->tool;
   if (tool && tool->dragging) {
     int ix, iy;
@@ -619,6 +807,24 @@ kp_canvas_release(KpCanvas *canvas, double wx, double wy)
 void
 kp_canvas_motion(KpCanvas *canvas, double wx, double wy)
 {
+  if (canvas->resize_pending && !canvas->resize_active) {
+    /* the handle only takes the gesture once the pointer really drags;
+     * below the threshold the motion is swallowed and a release will
+     * replay the tap to the tool instead */
+    if (hypot(wx - canvas->resize_start_wx, wy - canvas->resize_start_wy) <= 3.0)
+      return;
+    canvas->resize_pending = FALSE;
+    canvas->resize_active = TRUE;
+  }
+
+  if (canvas->resize_active) {
+    int ix = (int) floor(wx / canvas->zoom);
+    int iy = (int) floor(wy / canvas->zoom);
+    canvas_resize_propose(canvas, ix, iy);
+    gtk_widget_queue_draw(GTK_WIDGET(canvas));
+    return;
+  }
+
   int ix, iy;
   if (!image_coords(canvas, wx, wy, &ix, &iy))
     return;
@@ -628,6 +834,18 @@ kp_canvas_motion(KpCanvas *canvas, double wx, double wy)
   if (canvas->tool && canvas->tool->dragging && canvas->tool->update &&
       tool_context_ready(canvas))
     canvas->tool->update(canvas->tool, &canvas->ctx, ix, iy);
+
+  /* A canvas handle under the pointer owns the cursor, as a selection
+   * handle does through the tool's cursor hook. */
+  if (!canvas->pointer_down && canvas->image &&
+      !(canvas->ctx.has_selection &&
+        kp_selection_handle_at(canvas->ctx.selection, canvas->zoom, ix, iy) != KP_HANDLE_NONE)) {
+    int handle = canvas_handle_at(canvas, ix, iy);
+    if (handle != KP_HANDLE_NONE) {
+      set_cursor(canvas, canvas_handle_cursor_name(handle));
+      return;
+    }
+  }
 
   /* KolourPaint's hover(): every move asks the tool what a press here would do
    * and puts that on the pointer. While a drag is running the answer is the
@@ -656,16 +874,6 @@ kp_canvas_set_modifiers(KpCanvas *canvas, gboolean shift, gboolean control)
   canvas->ctx.control_pressed = control;
 }
 
-static void
-on_pressed(GtkGestureClick *press, gint n_press, double x, double y, gpointer user_data)
-{
-  (void) n_press;
-  KpCanvas *canvas = KP_CANVAS(user_data);
-  sync_modifiers(canvas, GTK_EVENT_CONTROLLER(press));
-  kp_canvas_press(canvas, x, y,
-                  gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(press)));
-}
-
 /* Finger contact, as opposed to mouse or stylus: touch motion arrives
  * through drag gestures, not the motion controller, which is why touch
  * strokes used to land as one straight line from press to release. */
@@ -678,11 +886,25 @@ current_event_is_touch(GtkEventController *controller)
 }
 
 static void
+on_pressed(GtkGestureClick *press, gint n_press, double x, double y, gpointer user_data)
+{
+  (void) n_press;
+  KpCanvas *canvas = KP_CANVAS(user_data);
+  if (current_event_is_touch(GTK_EVENT_CONTROLLER(press)))
+    canvas->touch_active = TRUE;
+  sync_modifiers(canvas, GTK_EVENT_CONTROLLER(press));
+  kp_canvas_press(canvas, x, y,
+                  gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(press)));
+}
+
+
+static void
 on_touch_drag_begin(GtkGestureDrag *drag, double x, double y, gpointer user_data)
 {
   KpCanvas *canvas = KP_CANVAS(user_data);
   sync_modifiers(canvas, GTK_EVENT_CONTROLLER(drag));
   canvas->touch_dragging = TRUE;
+  canvas->touch_active = TRUE;
 
   /* The click gesture already pressed on contact, which starts the
    * stroke at the contact point; only press here when it did not (or
@@ -717,6 +939,7 @@ on_touch_drag_end(GtkGestureDrag *drag, double x, double y, gpointer user_data)
   (void) x; (void) y;
   KpCanvas *canvas = KP_CANVAS(user_data);
   canvas->touch_dragging = FALSE;
+  canvas->touch_active = FALSE;
 
   double sx, sy, ox = 0.0, oy = 0.0;
   if (gtk_gesture_drag_get_start_point(drag, &sx, &sy) &&
@@ -738,6 +961,9 @@ on_released(GtkGestureClick *press, gint n_press, double x, double y, gpointer u
   if (current_event_is_touch(GTK_EVENT_CONTROLLER(press)) && canvas->touch_dragging)
     return;
 
+  if (current_event_is_touch(GTK_EVENT_CONTROLLER(press)))
+    canvas->touch_active = FALSE;
+
   kp_canvas_release(canvas, x, y);
 }
 
@@ -751,9 +977,32 @@ on_released(GtkGestureClick *press, gint n_press, double x, double y, gpointer u
 static void
 on_cancelled(GtkGesture *gesture, GtkEventSequenceState state, gpointer user_data)
 {
-  (void) gesture; (void) state;
+  (void) state;
   KpCanvas *canvas = KP_CANVAS(user_data);
+
+  /* The click gesture is cancelled when the touch-drag gesture claims
+   * the sequence mid-drag. That cancel is not an interruption: the
+   * drag gesture owns the contact now and will end the stroke itself.
+   * Ending it here lifted the selection and punched its hole partway
+   * through the drag, and the remaining updates pressed on bare canvas
+   * - the hole stayed behind as if the finger had erased it. (A cancel
+   * of the drag gesture itself still ends the stroke, below.) */
+  if (gesture == canvas->press_gesture &&
+      (canvas->touch_dragging || canvas->touch_active))
+    return;
+
   canvas->touch_dragging = FALSE;
+  canvas->touch_active = FALSE;
+  if (canvas->resize_active || canvas->resize_pending) {
+    /* a cancelled sequence abandons the resize, like Escape - it must
+     * not commit the bounds proposed at the interruption point, and a
+     * pending tap must not be replayed either */
+    canvas->resize_active = FALSE;
+    canvas->resize_pending = FALSE;
+    canvas->pointer_down = FALSE;
+    gtk_widget_queue_draw(GTK_WIDGET(canvas));
+    return;
+  }
   kp_canvas_release(canvas, canvas->pointer_x, canvas->pointer_y);
 }
 
@@ -854,6 +1103,9 @@ kp_canvas_class_init(KpCanvasClass *klass)
   signals[SIGNAL_SELECTION_CONTEXT_MENU] =
     g_signal_new("selection-context-menu", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
                  NULL, NULL, NULL, G_TYPE_NONE, 2, G_TYPE_DOUBLE, G_TYPE_DOUBLE);
+  signals[SIGNAL_CANVAS_RESIZED] =
+    g_signal_new("canvas-resized", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
+                 NULL, NULL, NULL, G_TYPE_NONE, 4, G_TYPE_INT, G_TYPE_INT, G_TYPE_INT, G_TYPE_INT);
 }
 
 static void

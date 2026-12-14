@@ -12,6 +12,7 @@
 #include "kp-tool.h"
 #include "kp-command.h"
 #include "kp-effects.h"
+#include "kp-export.h"
 #include <math.h>
 #include <pango/pangocairo.h>
 
@@ -54,6 +55,11 @@ struct _KpWindow {
   KpTool         *tool;
   GCancellable   *cancellable;    /* cancels a clipboard read on teardown */
   AdwDialog      *effects_dialog; /* the More Effects dialog, while it is open */
+  /* remembered export qualities, 0..100 (defaults set in init);
+   * Ctrl+S saves at these, the Save As dialog edits them */
+  int             jpeg_quality;
+  int             webp_quality;
+  int             pngquant_quality;
   int             pending;        /* operation waiting on the unsaved-changes prompt */
   KpRect          paste_rect;     /* the selection a paste created, if any */
   gboolean        has_paste_rect;
@@ -334,7 +340,7 @@ on_confirm_response(AdwAlertDialog *dialog, const char *response, gpointer user_
   if (!g_strcmp0(response, "save")) {
     GAction *save = g_action_map_lookup_action(G_ACTION_MAP(self), "save");
     if (save)
-      g_action_activate(save, NULL);   /* save_finished picks up self->pending */
+      g_action_activate(save, NULL);   /* the save path picks up self->pending */
     else
       self->pending = PENDING_NONE;
     return;
@@ -561,45 +567,405 @@ action_open(GSimpleAction *action, GVariant *param, gpointer user_data)
   g_object_unref(dialog);
 }
 
-static void
-save_finished(GObject *source, GAsyncResult *result, gpointer user_data)
-{
-  KpWindow *self = KP_WINDOW(user_data);
-  GtkFileDialog *dialog = GTK_FILE_DIALOG(source);
+/* ------------------------------------------------------------- export
+ *
+ * Save As is an export dialog, not a plain file chooser: format (PNG
+ * lossless, JPEG/WebP at a quality, or pngquant-compressed PNG), a
+ * live preview of the exact encoded bytes with their file size, and -
+ * for pngquant - the encoded palette, editable on top of the result.
+ * Palette edits patch the PLTE bytes of the pngquant output (see
+ * kp-export), so they change colours at the same file size.
+ *
+ * Ctrl+S keeps the quick path: it saves to the document's own path at
+ * the remembered quality for that path's format. */
+typedef struct {
+  KpWindow   *self;
+  GtkWidget  *dialog;
+  GtkWidget  *filename;
+  GtkWidget  *format_dropdown;
+  GtkWidget  *quality_row;
+  GtkWidget  *quality_scale;
+  GtkWidget  *quality_value;
+  GtkWidget  *preview;
+  GtkWidget  *size_label;
+  GtkWidget  *folder_label;
+  GtkWidget  *save_button;
+  GtkWidget  *palette_section;
+  GtkWidget  *palette_flow;
+  char       *folder;
+  KpExportFormat formats[4];
+  guint       n_formats;
+  GBytes     *bytes;       /* what Save would write (palette-patched) */
+  GBytes     *raw_bytes;   /* pngquant output before palette edits */
+  GArray     *palette;     /* KpColor overrides, index order */
+  guint       debounce_id;
+  gboolean    saved;       /* set by the save handler before closing */
+} KpExportState;
 
+static int
+export_quality_for(KpWindow *self, KpExportFormat format)
+{
+  switch (format) {
+    case KP_EXPORT_JPEG:     return self->jpeg_quality;
+    case KP_EXPORT_WEBP:     return self->webp_quality;
+    case KP_EXPORT_PNGQUANT: return self->pngquant_quality;
+    default:                 return 100;
+  }
+}
+
+static void
+export_set_quality(KpWindow *self, KpExportFormat format, int quality)
+{
+  quality = CLAMP(quality, 0, 100);
+  switch (format) {
+    case KP_EXPORT_JPEG:     self->jpeg_quality = quality; break;
+    case KP_EXPORT_WEBP:     self->webp_quality = quality; break;
+    case KP_EXPORT_PNGQUANT: self->pngquant_quality = quality; break;
+    default: break;
+  }
+}
+
+static KpExportFormat
+export_current_format(KpExportState *state)
+{
+  guint selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(state->format_dropdown));
+  return state->formats[MIN(selected, state->n_formats - 1)];
+}
+
+static void
+export_state_free(gpointer data)
+{
+  KpExportState *state = (KpExportState *) data;
+  if (state->debounce_id)
+    g_source_remove(state->debounce_id);
+  g_clear_pointer(&state->bytes, g_bytes_unref);
+  g_clear_pointer(&state->raw_bytes, g_bytes_unref);
+  g_clear_pointer(&state->palette, g_array_unref);
+  g_free(state->folder);
+  g_free(state);
+}
+
+static void
+export_update_preview(KpExportState *state)
+{
+  if (!state->bytes) {
+    gtk_picture_set_paintable(GTK_PICTURE(state->preview), NULL);
+    return;
+  }
+
+  GInputStream *stream = g_memory_input_stream_new_from_bytes(state->bytes);
+  GdkPixbuf *pb = gdk_pixbuf_new_from_stream(stream, NULL, NULL);
+  g_object_unref(stream);
+  if (pb) {
+    GdkTexture *texture = gdk_texture_new_for_pixbuf(pb);
+    gtk_picture_set_paintable(GTK_PICTURE(state->preview), GDK_PAINTABLE(texture));
+    g_object_unref(texture);
+    g_object_unref(pb);
+  } else {
+    gtk_picture_set_paintable(GTK_PICTURE(state->preview), NULL);
+  }
+}
+
+static void
+export_update_size_label(KpExportState *state)
+{
+  if (!state->bytes) {
+    gtk_label_set_text(GTK_LABEL(state->size_label), _("Preview unavailable"));
+    return;
+  }
+
+  KpImage *img = kp_document_image(state->self->doc);
+  char *size = g_format_size(g_bytes_get_size(state->bytes));
+  char *text = g_strdup_printf(_("%d × %d · %s"),
+                               kp_image_width(img), kp_image_height(img), size);
+  gtk_label_set_text(GTK_LABEL(state->size_label), text);
+  g_free(size);
+  g_free(text);
+}
+
+static void
+export_palette_changed(GtkColorDialogButton *button, GParamSpec *pspec, gpointer user_data)
+{
+  (void) pspec;
+  KpExportState *state = (KpExportState *) user_data;
+
+  guint index = (guint) GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(button), "kp-palette-index"));
+  if (!state->palette || index >= state->palette->len || !state->raw_bytes)
+    return;
+
+  const GdkRGBA *rgba = gtk_color_dialog_button_get_rgba(button);
+  if (!rgba)
+    return;
+  g_array_index(state->palette, KpColor, index) = rgba_to_color(rgba);
+
+  GBytes *patched = NULL;
+  if (kp_export_palette_patch(state->raw_bytes, state->palette, &patched)) {
+    g_clear_pointer(&state->bytes, g_bytes_unref);
+    state->bytes = patched;
+    export_update_preview(state);
+    export_update_size_label(state);   /* same size, by construction */
+  }
+}
+
+static void
+export_rebuild_palette(KpExportState *state)
+{
+  GtkFlowBox *flow = GTK_FLOW_BOX(state->palette_flow);
+
+  GtkWidget *child;
+  while ((child = gtk_widget_get_first_child(state->palette_flow)) != NULL)
+    gtk_flow_box_remove(flow, child);
+
+  if (!state->palette)
+    return;
+
+  for (guint i = 0; i < state->palette->len; i++) {
+    /* palette alphas matter, so these get their own alpha-capable
+     * dialog each (the button steals the reference, as in init) */
+    GtkColorDialog *dialog = gtk_color_dialog_new();
+    gtk_color_dialog_set_with_alpha(dialog, TRUE);
+    GtkWidget *button = gtk_color_dialog_button_new(dialog);
+    gtk_widget_set_name(button, "kp-palette-swatch");
+    GdkRGBA rgba = color_to_rgba(g_array_index(state->palette, KpColor, i));
+    gtk_color_dialog_button_set_rgba(GTK_COLOR_DIALOG_BUTTON(button), &rgba);
+    gtk_widget_set_size_request(button, 30, 30);
+    g_object_set_data(G_OBJECT(button), "kp-palette-index", GSIZE_TO_POINTER(i));
+    g_signal_connect(button, "notify::rgba", G_CALLBACK(export_palette_changed), state);
+    gtk_flow_box_append(flow, button);
+  }
+}
+
+/* Encode the current choice and show exactly what Save would write.
+ * Settling first makes the bytes the on-screen pixels, floating
+ * selection included. pngquant runs synchronously; the debounce in
+ * export_schedule keeps slider drags from queueing encodes. */
+static void
+export_refresh(KpExportState *state)
+{
+  KpWindow *self = state->self;
+  KpExportFormat format = export_current_format(state);
+
+  settle(self, NULL);
+
+  GBytes *bytes = NULL;
   GError *error = NULL;
-  GFile *file = gtk_file_dialog_save_finish(dialog, result, &error);
-  if (!file) {
-    self->pending = PENDING_NONE;      /* the operation that asked to save is off */
-    if (!g_error_matches(error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_DISMISSED)) {
-      char *toast = g_strdup_printf(_("Save failed: %s"), error->message);
-      adw_toast_overlay_add_toast(self->toasts, adw_toast_new(toast));
-    }
+  if (!kp_export_encode(kp_document_image(self->doc), format,
+                        export_quality_for(self, format), &bytes, &error)) {
+    g_clear_pointer(&state->bytes, g_bytes_unref);
+    g_clear_pointer(&state->raw_bytes, g_bytes_unref);
+    g_clear_pointer(&state->palette, g_array_unref);
+    export_rebuild_palette(state);
+    export_update_preview(state);
+    char *text = g_strdup_printf(_("Preview unavailable: %s"),
+                                 error ? error->message : "");
+    gtk_label_set_text(GTK_LABEL(state->size_label), text);
+    g_free(text);
+    gtk_widget_set_sensitive(state->save_button, FALSE);
     g_clear_error(&error);
     return;
   }
 
-  char *path = g_file_get_path(file);
-  g_object_unref(file);
+  g_clear_pointer(&state->bytes, g_bytes_unref);
+  state->bytes = bytes;
+  gtk_widget_set_sensitive(state->save_button, TRUE);
 
-  settle(self, NULL);            /* the file gets what is on screen */
-
-  GError *save_error = NULL;
-  if (!kp_document_save(self->doc, path, &save_error)) {
-    char *toast = g_strdup_printf(_("Could not save %s: %s"), path,
-                                  save_error ? save_error->message : "");
-    adw_toast_overlay_add_toast(self->toasts, adw_toast_new(toast));
-    g_clear_error(&save_error);
-  } else {
-    char *toast = g_strdup_printf(_("Saved %s"), path);
-    adw_toast_overlay_add_toast(self->toasts, adw_toast_new(toast));
-    g_free(toast);
+  g_clear_pointer(&state->raw_bytes, g_bytes_unref);
+  g_clear_pointer(&state->palette, g_array_unref);
+  if (format == KP_EXPORT_PNGQUANT) {
+    state->raw_bytes = g_bytes_ref(bytes);
+    kp_export_palette_extract(bytes, &state->palette);   /* may stay NULL */
   }
-  update_title(self);
-  g_free(path);
+  export_rebuild_palette(state);
+  export_update_preview(state);
+  export_update_size_label(state);
+}
 
+static gboolean
+export_regen_idle(gpointer user_data)
+{
+  KpExportState *state = (KpExportState *) user_data;
+  state->debounce_id = 0;
+  export_refresh(state);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+export_schedule_refresh(KpExportState *state)
+{
+  if (state->debounce_id)
+    g_source_remove(state->debounce_id);
+  state->debounce_id = g_timeout_add(350, export_regen_idle, state);
+}
+
+/* "photo.png" with JPEG chosen becomes "photo.jpg": strip a known image
+ * extension, then append the chosen format's. */
+static char *
+export_filename_for(const char *name, KpExportFormat format)
+{
+  const char *dot = strrchr(name, '.');
+  const char *slash = strrchr(name, '/');
+  char *base;
+  if (dot && (!slash || dot > slash) &&
+      (g_ascii_strcasecmp(dot, ".png") == 0 || g_ascii_strcasecmp(dot, ".jpg") == 0 ||
+       g_ascii_strcasecmp(dot, ".jpeg") == 0 || g_ascii_strcasecmp(dot, ".webp") == 0 ||
+       g_ascii_strcasecmp(dot, ".bmp") == 0 || g_ascii_strcasecmp(dot, ".tiff") == 0 ||
+       g_ascii_strcasecmp(dot, ".tif") == 0))
+    base = g_strndup(name, (gsize) (dot - name));
+  else
+    base = g_strdup(name);
+
+  char *out = g_strdup_printf("%s.%s", base, kp_export_format_extension(format));
+  g_free(base);
+  return out;
+}
+
+static void
+export_format_changed(GObject *dropdown, GParamSpec *pspec, gpointer user_data)
+{
+  (void) pspec;
+  KpExportState *state = (KpExportState *) user_data;
+  KpExportFormat format = export_current_format(state);
+
+  gboolean lossy = format != KP_EXPORT_PNG;
+  gtk_widget_set_sensitive(state->quality_row, lossy);
+  /* setting the scale re-fires its handler with the same remembered
+   * value, which just re-schedules the refresh this handler also does */
+  gtk_range_set_value(GTK_RANGE(state->quality_scale),
+                      export_quality_for(state->self, format));
+  char *text = g_strdup_printf("%d", export_quality_for(state->self, format));
+  gtk_label_set_text(GTK_LABEL(state->quality_value), text);
+  g_free(text);
+
+  gtk_widget_set_visible(state->palette_section, format == KP_EXPORT_PNGQUANT);
+
+  const char *current = gtk_editable_get_text(GTK_EDITABLE(state->filename));
+  char *adjusted = export_filename_for(current, format);
+  gtk_editable_set_text(GTK_EDITABLE(state->filename), adjusted);
+  g_free(adjusted);
+  (void) dropdown;
+
+  export_schedule_refresh(state);
+}
+
+static void
+export_quality_changed(GtkRange *range, gpointer user_data)
+{
+  KpExportState *state = (KpExportState *) user_data;
+  int quality = (int) gtk_range_get_value(range);
+  export_set_quality(state->self, export_current_format(state), quality);
+
+  char *text = g_strdup_printf("%d", quality);
+  gtk_label_set_text(GTK_LABEL(state->quality_value), text);
+  g_free(text);
+
+  export_schedule_refresh(state);
+}
+
+static void
+export_save_clicked(GtkButton *button, gpointer user_data)
+{
+  (void) button;
+  KpExportState *state = (KpExportState *) user_data;
+  KpWindow *self = state->self;
+  if (!state->bytes)
+    return;
+
+  const char *name = gtk_editable_get_text(GTK_EDITABLE(state->filename));
+  if (!name || !*name)
+    name = "untitled";
+  char *filename = export_filename_for(name, export_current_format(state));
+  char *path = g_build_filename(state->folder ? state->folder : g_get_home_dir(),
+                                filename, NULL);
+  g_free(filename);
+
+  /* The preview bytes are the file: written verbatim, palette edits
+   * included, so what was previewed is what lands on disk. */
+  GError *error = NULL;
+  gsize len = 0;
+  const void *data = g_bytes_get_data(state->bytes, &len);
+  if (!g_file_set_contents(path, data, (gssize) len, &error)) {
+    char *toast = g_strdup_printf(_("Could not save %s: %s"), path,
+                                  error ? error->message : "");
+    adw_toast_overlay_add_toast(self->toasts, adw_toast_new(toast));
+    g_clear_error(&error);
+    g_free(path);
+    return;
+  }
+
+  char *toast = g_strdup_printf(_("Saved %s"), path);
+  adw_toast_overlay_add_toast(self->toasts, adw_toast_new(toast));
+  g_free(toast);
+
+  kp_document_set_path(self->doc, path);
+  kp_document_set_modified(self->doc, FALSE);
+  update_title(self);
+
+  state->saved = TRUE;
+  GtkWidget *dialog = state->dialog;
+  g_free(path);
+  adw_dialog_close(ADW_DIALOG(dialog));
+
+  /* may destroy the window: last thing touched */
   if (self->pending && !kp_document_is_modified(self->doc))
-    continue_pending(self);            /* may destroy the window: last thing we touch */
+    continue_pending(self);
+}
+
+/* Closing without saving drops an operation that was waiting on this
+ * save (the old file dialog's dismiss did the same), instead of letting
+ * a later unrelated save resume it. */
+static void
+export_dialog_closed(AdwDialog *dialog, gpointer user_data)
+{
+  (void) dialog;
+  KpExportState *state = (KpExportState *) user_data;
+  if (!state->saved)
+    state->self->pending = PENDING_NONE;
+}
+
+static void
+export_cancel_clicked(GtkButton *button, gpointer user_data)
+{
+  (void) user_data;
+  GtkWidget *dialog = gtk_widget_get_ancestor(GTK_WIDGET(button), ADW_TYPE_DIALOG);
+  if (dialog)
+    adw_dialog_close(ADW_DIALOG(dialog));
+}
+
+static void
+export_folder_finished(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  KpExportState *state = (KpExportState *) user_data;
+  GtkFileDialog *dialog = GTK_FILE_DIALOG(source);
+
+  GError *error = NULL;
+  GFile *file = gtk_file_dialog_select_folder_finish(dialog, result, &error);
+  if (file) {
+    g_free(state->folder);
+    state->folder = g_file_get_path(file);
+    gtk_label_set_text(GTK_LABEL(state->folder_label), state->folder);
+    g_object_unref(file);
+  }
+  g_clear_error(&error);
+  g_object_unref(state->dialog);   /* the reference taken in export_folder_clicked */
+}
+
+static void
+export_folder_clicked(GtkButton *button, gpointer user_data)
+{
+  (void) button;
+  KpExportState *state = (KpExportState *) user_data;
+
+  GtkFileDialog *dialog = gtk_file_dialog_new();
+  gtk_file_dialog_set_title(dialog, _("Save Image In"));
+  gtk_file_dialog_set_modal(dialog, TRUE);
+  if (state->folder)
+    gtk_file_dialog_set_initial_folder(dialog, g_file_new_for_path(state->folder));
+
+  /* keep the export dialog (and its state) alive until the callback */
+  g_object_ref(state->dialog);
+  gtk_file_dialog_select_folder(dialog, GTK_WINDOW(state->self), NULL,
+                                export_folder_finished, state);
+  g_object_unref(dialog);
 }
 
 static void
@@ -608,22 +974,204 @@ action_save_as(GSimpleAction *action, GVariant *param, gpointer user_data)
   KpWindow *self = KP_WINDOW(user_data);
   (void) action; (void) param;
 
-  GtkFileDialog *dialog = gtk_file_dialog_new();
-  gtk_file_dialog_set_title(dialog, _("Save Image"));
-  gtk_file_dialog_set_modal(dialog, TRUE);
-  gtk_file_dialog_set_initial_folder(dialog, g_file_new_for_path(g_get_home_dir()));
-  gtk_file_dialog_set_initial_name(dialog, kp_document_path(self->doc) ?
-                                   kp_document_display_name(self->doc) : "untitled.png");
+  KpExportState *state = g_new0(KpExportState, 1);
+  state->self = self;
 
-  GListModel *filters = make_file_filters();
-  gtk_file_dialog_set_filters(dialog, filters);
-  GtkFileFilter *first = GTK_FILE_FILTER(g_list_model_get_item(filters, 0));
-  gtk_file_dialog_set_default_filter(dialog, first);
-  g_object_unref(first);
-  g_object_unref(filters);
+  const char *doc_path = kp_document_path(self->doc);
+  if (doc_path) {
+    char *dir = g_path_get_dirname(doc_path);
+    state->folder = dir;
+  } else {
+    state->folder = g_strdup(g_get_home_dir());
+  }
 
-  gtk_file_dialog_save(dialog, GTK_WINDOW(self), NULL, save_finished, self);
-  g_object_unref(dialog);
+  AdwDialog *dialog = adw_dialog_new();
+  adw_dialog_set_title(dialog, _("Save Image"));
+  adw_dialog_set_content_width(dialog, 560);
+  state->dialog = GTK_WIDGET(dialog);
+  g_object_set_data_full(G_OBJECT(state->dialog), "kp-export-state", state,
+                         (GDestroyNotify) export_state_free);
+  g_signal_connect(dialog, "closed", G_CALLBACK(export_dialog_closed), state);
+
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+  gtk_widget_set_margin_start(box, 18);
+  gtk_widget_set_margin_end(box, 18);
+  gtk_widget_set_margin_top(box, 18);
+  gtk_widget_set_margin_bottom(box, 18);
+
+  /* file name + folder */
+  GtkWidget *filename = gtk_entry_new();
+  gtk_widget_set_name(filename, "kp-export-filename");
+  gtk_editable_set_text(GTK_EDITABLE(filename),
+                        doc_path ? kp_document_display_name(self->doc) : "untitled.png");
+  gtk_widget_set_hexpand(filename, TRUE);
+  g_signal_connect(filename, "activate", G_CALLBACK(export_save_clicked), state);
+  state->filename = filename;
+
+  GtkWidget *folder_label = gtk_label_new(state->folder);
+  gtk_widget_set_name(folder_label, "kp-export-folder-label");
+  gtk_label_set_ellipsize(GTK_LABEL(folder_label), PANGO_ELLIPSIZE_END);
+  gtk_widget_set_hexpand(folder_label, TRUE);
+  state->folder_label = folder_label;
+
+  GtkWidget *folder_button = gtk_button_new_with_label(_("Folder…"));
+  gtk_widget_set_name(folder_button, "kp-export-folder-button");
+  g_signal_connect(folder_button, "clicked", G_CALLBACK(export_folder_clicked), state);
+
+  GtkWidget *name_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_box_append(GTK_BOX(name_row), gtk_label_new(_("File name")));
+  gtk_box_append(GTK_BOX(name_row), filename);
+  GtkWidget *folder_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_box_append(GTK_BOX(folder_row), folder_label);
+  gtk_box_append(GTK_BOX(folder_row), folder_button);
+
+  /* format, from what this system can actually encode */
+  const struct { KpExportFormat format; const char *label; } choices[] = {
+    { KP_EXPORT_PNG,      N_("PNG (lossless)") },
+    { KP_EXPORT_JPEG,     N_("JPEG") },
+    { KP_EXPORT_WEBP,     N_("WebP") },
+    { KP_EXPORT_PNGQUANT, N_("PNG (compressed, pngquant)") },
+  };
+  GPtrArray *labels = g_ptr_array_new();
+  for (guint i = 0; i < G_N_ELEMENTS(choices); i++) {
+    if (kp_export_format_available(choices[i].format)) {
+      state->formats[state->n_formats++] = choices[i].format;
+      g_ptr_array_add(labels, (gpointer) _(choices[i].label));
+    }
+  }
+  g_ptr_array_add(labels, NULL);
+  GtkWidget *dropdown = gtk_drop_down_new_from_strings((const char * const *) labels->pdata);
+  g_ptr_array_free(labels, TRUE);
+  gtk_widget_set_name(dropdown, "kp-export-format");
+  gtk_widget_set_hexpand(dropdown, TRUE);
+
+  KpExportFormat initial = KP_EXPORT_PNG;
+  if (doc_path)
+    kp_export_format_for_path(doc_path, &initial);
+  guint initial_index = 0;
+  for (guint i = 0; i < state->n_formats; i++)
+    if (state->formats[i] == initial)
+      initial_index = i;
+  gtk_drop_down_set_selected(GTK_DROP_DOWN(dropdown), initial_index);
+  state->format_dropdown = dropdown;
+
+  GtkWidget *format_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_box_append(GTK_BOX(format_row), gtk_label_new(_("Format")));
+  gtk_box_append(GTK_BOX(format_row), dropdown);
+
+  /* quality (irrelevant for lossless PNG, insensitive there) */
+  GtkWidget *quality_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0, 100, 1);
+  gtk_widget_set_name(quality_scale, "kp-export-quality");
+  gtk_widget_set_hexpand(quality_scale, TRUE);
+  gtk_range_set_value(GTK_RANGE(quality_scale),
+                      export_quality_for(self, state->formats[initial_index]));
+  state->quality_scale = quality_scale;
+
+  GtkWidget *quality_value = gtk_label_new(NULL);
+  gtk_widget_set_name(quality_value, "kp-export-quality-value");
+  state->quality_value = quality_value;
+
+  GtkWidget *quality_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_name(quality_row, "kp-export-quality-row");
+  gtk_box_append(GTK_BOX(quality_row), gtk_label_new(_("Quality")));
+  gtk_box_append(GTK_BOX(quality_row), quality_scale);
+  gtk_box_append(GTK_BOX(quality_row), quality_value);
+  state->quality_row = quality_row;
+  gtk_widget_set_sensitive(quality_row, state->formats[initial_index] != KP_EXPORT_PNG);
+
+  /* preview + size */
+  GtkWidget *preview = gtk_picture_new();
+  gtk_widget_set_name(preview, "kp-export-preview");
+  gtk_widget_add_css_class(preview, "kpaint-checker");
+  gtk_picture_set_content_fit(GTK_PICTURE(preview), GTK_CONTENT_FIT_CONTAIN);
+  gtk_widget_set_size_request(preview, 480, 200);
+  gtk_widget_set_hexpand(preview, TRUE);
+  state->preview = preview;
+
+  GtkWidget *size_label = gtk_label_new(NULL);
+  gtk_widget_set_name(size_label, "kp-export-size");
+  gtk_widget_add_css_class(size_label, "dim-label");
+  state->size_label = size_label;
+
+  /* pngquant palette editing */
+  GtkWidget *palette_section = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+  gtk_widget_set_name(palette_section, "kp-export-palette-section");
+  gtk_box_append(GTK_BOX(palette_section),
+                 gtk_label_new(_("Palette — editing a colour keeps the file size:")));
+  GtkWidget *palette_flow = gtk_flow_box_new();
+  gtk_widget_set_name(palette_flow, "kp-export-palette");
+  gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(palette_flow), 16);
+  gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(palette_flow), GTK_SELECTION_NONE);
+  GtkWidget *palette_scroll = gtk_scrolled_window_new();
+  gtk_widget_set_size_request(palette_scroll, -1, 110);
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(palette_scroll), palette_flow);
+  gtk_box_append(GTK_BOX(palette_section), palette_scroll);
+  gtk_widget_set_visible(palette_section,
+                         state->formats[initial_index] == KP_EXPORT_PNGQUANT);
+  state->palette_section = palette_section;
+  state->palette_flow = palette_flow;
+
+  GtkWidget *cancel = gtk_button_new_with_label(_("Cancel"));
+  g_signal_connect(cancel, "clicked", G_CALLBACK(export_cancel_clicked), state);
+  GtkWidget *save = gtk_button_new_with_label(_("Save"));
+  gtk_widget_set_name(save, "kp-export-save");
+  gtk_widget_add_css_class(save, "suggested-action");
+  g_signal_connect(save, "clicked", G_CALLBACK(export_save_clicked), state);
+  state->save_button = save;
+
+  GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_halign(buttons, GTK_ALIGN_END);
+  gtk_box_append(GTK_BOX(buttons), cancel);
+  gtk_box_append(GTK_BOX(buttons), save);
+
+  gtk_box_append(GTK_BOX(box), name_row);
+  gtk_box_append(GTK_BOX(box), folder_row);
+  gtk_box_append(GTK_BOX(box), format_row);
+  gtk_box_append(GTK_BOX(box), quality_row);
+  gtk_box_append(GTK_BOX(box), preview);
+  gtk_box_append(GTK_BOX(box), size_label);
+  gtk_box_append(GTK_BOX(box), palette_section);
+  gtk_box_append(GTK_BOX(box), buttons);
+  adw_dialog_set_child(dialog, box);
+
+  g_signal_connect(dropdown, "notify::selected", G_CALLBACK(export_format_changed), state);
+  g_signal_connect(quality_scale, "value-changed", G_CALLBACK(export_quality_changed), state);
+  {
+    char *text = g_strdup_printf("%d", export_quality_for(self, state->formats[initial_index]));
+    gtk_label_set_text(GTK_LABEL(quality_value), text);
+    g_free(text);
+  }
+
+  adw_dialog_present(dialog, GTK_WIDGET(self));
+  export_refresh(state);
+}
+
+/* Ctrl+S: save to the document's own path at the remembered quality
+ * for that path's format (pngquant is export-dialog only; a .png path
+ * always means the lossless PNG). Other formats keep kp_document_save. */
+static gboolean
+save_document_to(KpWindow *self, const char *path, GError **error)
+{
+  settle(self, NULL);            /* the file gets what is on screen */
+
+  KpExportFormat format;
+  if (kp_export_format_for_path(path, &format) && kp_export_format_available(format)) {
+    GBytes *bytes = NULL;
+    if (!kp_export_encode(kp_document_image(self->doc), format,
+                          export_quality_for(self, format), &bytes, error))
+      return FALSE;
+    gsize len = 0;
+    const void *data = g_bytes_get_data(bytes, &len);
+    gboolean ok = g_file_set_contents(path, data, (gssize) len, error);
+    g_bytes_unref(bytes);
+    if (ok) {
+      kp_document_set_path(self->doc, path);
+      kp_document_set_modified(self->doc, FALSE);
+    }
+    return ok;
+  }
+
+  return kp_document_save(self->doc, path, error);
 }
 
 static void
@@ -637,9 +1185,7 @@ action_save(GSimpleAction *action, GVariant *param, gpointer user_data)
   }
 
   GError *error = NULL;
-  settle(self, NULL);            /* the file gets what is on screen */
-
-  if (!kp_document_save(self->doc, kp_document_path(self->doc), &error)) {
+  if (!save_document_to(self, kp_document_path(self->doc), &error)) {
     adw_toast_overlay_add_toast(self->toasts,
                                 adw_toast_new(g_strdup_printf(_("Could not save: %s"),
                                                                error ? error->message : "")));
@@ -783,6 +1329,34 @@ on_selection_changed(KpCanvas *canvas, gpointer user_data)
  * selectionToolRMBMenu): the transforms and clipboard acts that apply
  * to the selection, bound to the same win.* actions as the menus, so
  * they act on the selection exactly as the menu-bar entries now do. */
+/* A canvas-edge handle drag ended: place the image at (dx, dy) in the
+ * new bounds as one undo step. A selection rides along with its pixels:
+ * settling first lands any floating pixmap, then the rect shifts by the
+ * same offset (or clears if it lands wholly outside the new canvas). */
+static void
+on_canvas_resized(KpCanvas *canvas, gint dx, gint dy, gint w, gint h, gpointer user_data)
+{
+  KpWindow *self = KP_WINDOW(user_data);
+  (void) canvas;
+
+  settle(self, NULL);
+
+  gboolean has_selection = kp_canvas_has_selection(self->canvas);
+  KpRect sel = has_selection ? kp_canvas_get_selection(self->canvas) : kp_rect_empty();
+
+  KpImage *next = kp_image_resized_at(kp_document_image(self->doc), w, h, dx, dy);
+  if (!next)
+    return;
+  apply_image_command(self, next, _("Resize Canvas"));
+
+  if (has_selection) {
+    KpRect shifted = { sel.x + dx, sel.y + dy, sel.w, sel.h };
+    gboolean inside = kp_rect_valid((KpRect){ 0, 0, w, h }) &&
+                      kp_rect_valid(kp_rect_intersect(shifted, (KpRect){ 0, 0, w, h }));
+    kp_canvas_set_selection(self->canvas, inside ? shifted : kp_rect_empty());
+  }
+}
+
 static void
 on_selection_context_menu(KpCanvas *canvas, double x, double y, gpointer user_data)
 {
@@ -2476,7 +3050,9 @@ install_css(void)
     "box.kpaint-sidebar { padding: 8px; min-width: 200px;\n"
     "                     border-right: 1px solid alpha(currentColor, 0.15); }\n"
     "button.kpaint-cell { padding: 0; min-width: 20px; min-height: 18px; }\n"
-    "button.kpaint-cell:hover { outline: 2px solid alpha(currentColor, 0.6); outline-offset: -2px; }\n";
+    "button.kpaint-cell:hover { outline: 2px solid alpha(currentColor, 0.6); outline-offset: -2px; }\n"
+    "/* the export dialog's preview backdrop: alpha shows as a checker */\n"
+    ".kpaint-checker { background-image: repeating-linear-gradient(0deg, alpha(currentColor,0.18), alpha(currentColor,0.18) 8px, transparent 8px, transparent 16px), repeating-linear-gradient(90deg, alpha(currentColor,0.18), alpha(currentColor,0.18) 8px, transparent 8px, transparent 16px); }\n";
 
   static gboolean done = FALSE;
   if (done)
@@ -2554,6 +3130,9 @@ kp_window_init(KpWindow *self)
   self->cancellable = g_cancellable_new();
   self->history = kp_history_new(KP_HISTORY_DEFAULT_BUDGET);
   self->doc = kp_document_new(800, 600);
+  self->jpeg_quality = 90;
+  self->webp_quality = 80;
+  self->pngquant_quality = 80;
 
   ensure_tool_icons();
   install_css();
@@ -2784,6 +3363,7 @@ kp_window_init(KpWindow *self)
   g_signal_connect(self->canvas, "color-picked", G_CALLBACK(on_color_picked), self);
   g_signal_connect(self->canvas, "selection-context-menu",
                    G_CALLBACK(on_selection_context_menu), self);
+  g_signal_connect(self->canvas, "canvas-resized", G_CALLBACK(on_canvas_resized), self);
 
   /* The polygon tool needs Enter / Backspace / Escape mid-shape. The canvas is
    * not focusable (the tools are driven by the pointer), so the window listens
@@ -2928,6 +3508,62 @@ GtkWidget *
 kp_window_new(AdwApplication *app)
 {
   return g_object_new(KP_TYPE_WINDOW, "application", app, NULL);
+}
+
+static void
+on_app_activate(GtkApplication *app, gpointer user_data)
+{
+  (void) user_data;
+  GtkWidget *window = kp_window_new(ADW_APPLICATION(app));
+  gtk_window_set_title(GTK_WINDOW(window), "KPaint");
+  gtk_window_set_default_size(GTK_WINDOW(window), 1100, 760);
+  gtk_window_present(GTK_WINDOW(window));
+}
+
+/* One window per file, and a blank window for a fileless launch. The
+ * old handler reused the active window and loaded every file into it
+ * in turn, so opening a second image (or relaunching, which the
+ * desktop file's %U turns into an open with no files) just focused the
+ * running window and replaced its document. */
+static void
+on_app_open(GtkApplication *app, GFile **files, gint n_files, gpointer user_data)
+{
+  (void) user_data;
+
+  GtkWindow *last = NULL;
+  for (gint i = 0; i < n_files; i++) {
+    char *path = g_file_get_path(files[i]);
+    if (!path)
+      continue;   /* remote locations have no path to load from here */
+    GtkWindow *window = GTK_WINDOW(kp_window_new(ADW_APPLICATION(app)));
+    gtk_window_set_default_size(window, 1100, 760);
+    kp_window_open_file(KP_WINDOW(window), path);
+    g_free(path);
+    last = window;
+  }
+
+  if (!last) {
+    last = GTK_WINDOW(kp_window_new(ADW_APPLICATION(app)));
+    gtk_window_set_default_size(last, 1100, 760);
+  }
+  gtk_window_present(last);
+}
+
+AdwApplication *
+kp_app_new(void)
+{
+  /* NON_UNIQUE, deliberately: without it GIO keeps one primary instance
+   * per application id, so launching KPaint again (or opening a file
+   * with it) forwards to the running process and merely focuses its
+   * window. KolourPaint runs side by side with itself, and so does this
+   * - every launch is its own instance with its own windows. */
+  AdwApplication *app = adw_application_new("org.gmaleksand.kpaint",
+                                            G_APPLICATION_HANDLES_OPEN |
+                                            G_APPLICATION_NON_UNIQUE);
+  g_signal_connect(app, "activate", G_CALLBACK(on_app_activate), NULL);
+  g_signal_connect(app, "open", G_CALLBACK(on_app_open), NULL);
+  kp_window_set_accels(GTK_APPLICATION(app));
+  return app;
 }
 
 void

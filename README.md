@@ -25,7 +25,8 @@ Dependencies (Debian names): `libgtk-4-dev` (>= 4.14), `libadwaita-1-dev`
 ```sh
 ./scripts/install-user.sh          # per-user, no root: ~/.local
 sudo meson install -C _build       # system-wide, whatever prefix _build has
-meson uninstall -C _user           # undo the per-user install
+ninja -C _user uninstall           # undo the per-user install
+./scripts/uninstall-user.sh        # same, plus cache refresh
 ```
 
 `scripts/install-user.sh` configures a separate `_user` build dir with

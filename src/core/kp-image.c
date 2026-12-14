@@ -388,6 +388,17 @@ kp_image_extended(const KpImage *img, int w, int h)
   return out;
 }
 
+KpImage *
+kp_image_resized_at(const KpImage *img, int w, int h, int dx, int dy)
+{
+  if (!img || w < 1 || h < 1)
+    return NULL;
+
+  KpImage *out = kp_image_new(w, h);
+  kp_image_blit(out, img, dx, dy, FALSE);
+  return out;
+}
+
 void
 kp_image_flip(KpImage *img, gboolean horizontal)
 {

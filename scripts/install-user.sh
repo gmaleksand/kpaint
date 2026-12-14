@@ -44,4 +44,4 @@ fi
 echo
 echo "KPaint is installed under $prefix - search for 'kpaint' in the overview."
 echo "Launcher: $apps/org.gmaleksand.kpaint.desktop"
-echo "Remove it again with: meson uninstall -C $build"
+echo "Remove it again with: $src/scripts/uninstall-user.sh"

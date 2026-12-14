@@ -54,6 +54,12 @@ KpImage        *kp_image_scaled(const KpImage *img, int w, int h, gboolean smoot
 /* Grow or trim the canvas at the top-left, keeping the pixels that fit.
  * KolourPaint grows the document when a pasted image is larger than it. */
 KpImage        *kp_image_extended(const KpImage *img, int w, int h);
+/* kp_image_extended with an anchor: the old image placed at (dx, dy) in
+ * the new w*h canvas - negative offsets crop its left/top, positive
+ * ones crop from the other side by shifting it in and clipping. This is
+ * what the canvas edge handles produce: dragging the left edge out
+ * grows the canvas on the left and moves the picture right. */
+KpImage        *kp_image_resized_at(const KpImage *img, int w, int h, int dx, int dy);
 void            kp_image_flip(KpImage *img, gboolean horizontal);
 KpImage        *kp_image_rotated(const KpImage *img, int degrees);  /* 90/180/270 CW */
 /* kpPixmapFX::rotate() for any angle, clockwise positive: the source

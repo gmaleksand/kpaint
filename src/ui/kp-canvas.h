@@ -104,6 +104,9 @@ void         kp_canvas_commit_text (KpCanvas *canvas);
  *                                     inside the selection under the
  *                                     Selection tool, in widget coordinates;
  *                                     show the selection menu there
+ *   "canvas-resized" (gint dx, gint dy, gint w, gint h) - a canvas-edge
+ *                                     handle drag ended: place the image
+ *                                     at (dx, dy) in a w*h canvas
  */
 
 #endif /* KP_CANVAS_H */

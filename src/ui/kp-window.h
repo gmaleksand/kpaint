@@ -9,6 +9,10 @@
 #define KP_TYPE_WINDOW (kp_window_get_type())
 G_DECLARE_FINAL_TYPE(KpWindow, kp_window, KP, WINDOW, AdwApplicationWindow)
 
+/* The application, deliberately non-unique (see kp_app_new in kp-window.c):
+ * every launch is its own instance, so two KPaints can run side by side. */
+AdwApplication *kp_app_new(void);
+
 GtkWidget *kp_window_new(AdwApplication *app);
 void       kp_window_set_accels(GtkApplication *app);
 void       kp_window_open_file(KpWindow *window, const char *path);

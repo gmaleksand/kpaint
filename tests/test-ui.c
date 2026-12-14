@@ -4,12 +4,14 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
+#include <glib/gstdio.h>
 #include <gtk/gtk.h>
 #include "kp-canvas.h"
 #include "kp-tool.h"
 #include "kp-image.h"
 #include "kp-window.h"
 #include "kp-document.h"
+#include "kp-export.h"
 
 /* One history shared by the canvas tests: the canvas refuses to run tools
  * without an image *and* a history, exactly as the window wires them up. */
@@ -865,7 +867,9 @@ test_drag_renders_at_the_cursor(void)
   g_assert_cmpint(g, ==, 0);
   g_assert_cmpint(b, ==, 0);
 
-  argb_pixel(shot, 2, 2, &r, &g, &b);            /* and not parked in the corner */
+  /* and not parked in the corner: (15,2) is beside the NW canvas
+   * resize handle, which paints (2,2) white now */
+  argb_pixel(shot, 15, 2, &r, &g, &b);
   g_assert_cmpint(r, ==, 0);
   g_assert_cmpint(b, ==, 255);
 
@@ -1953,6 +1957,427 @@ test_touch_wiring(void)
   g_object_unref(app);
 }
 
+/* A touchscreen selection drag must survive the click gesture being
+ * cancelled when the touch-drag gesture claims the sequence: that
+ * cancel used to end the drag where the finger was - hole punched,
+ * selection stranded partway - and the rest of the drag pressed on
+ * bare canvas, leaving the hole behind like an erasure. The gestures
+ * are driven through their own signals, the way GTK drives them. */
+static void
+test_touch_select_drag(void)
+{
+  g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL);
+
+  AdwApplication *app = adw_application_new("org.gmaleksand.kpaint.test.touchsel", G_APPLICATION_NON_UNIQUE);
+  g_application_register(G_APPLICATION(app), NULL, NULL);
+
+  KpWindow *win = KP_WINDOW(kp_window_new(app));
+  gtk_window_set_default_size(GTK_WINDOW(win), 1100, 760);
+  gtk_window_present(GTK_WINDOW(win));
+  pump(200);
+
+  KpCanvas *c = kp_window_get_canvas(win);
+  KpDocument *doc = kp_window_get_document(win);
+
+  KpColor blue = kp_color_new(0, 0, 255, 255), red = kp_color_new(255, 0, 0, 255);
+  KpImage *img = kp_image_new(60, 40);
+  kp_image_fill_rect(img, (KpRect){ 0, 0, 60, 40 }, blue);
+  kp_image_fill_rect(img, (KpRect){ 40, 20, 10, 10 }, red);
+  kp_document_set_image(doc, img);
+  kp_canvas_set_image(c, img);
+  kp_canvas_set_zoom(c, 1.0);
+  kp_canvas_set_tool(c, kp_tool_find("select"));
+  kp_canvas_set_selection(c, (KpRect){ 40, 20, 10, 10 });
+
+  GtkGesture *press = NULL, *drag = NULL;
+  GtkEventController *motion = NULL;
+  GListModel *controllers = gtk_widget_observe_controllers(GTK_WIDGET(c));
+  guint n = g_list_model_get_n_items(controllers);
+  for (guint i = 0; i < n; i++) {
+    gpointer item = g_list_model_get_item(controllers, i);
+    if (GTK_IS_GESTURE_CLICK(item))
+      press = GTK_GESTURE(item);
+    else if (GTK_IS_GESTURE_DRAG(item))
+      drag = GTK_GESTURE(item);
+    else if (GTK_IS_EVENT_CONTROLLER_MOTION(item))
+      motion = GTK_EVENT_CONTROLLER(item);
+    else
+      g_object_unref(item);
+  }
+  g_object_unref(controllers);
+  g_assert_nonnull(press);
+  g_assert_nonnull(drag);
+  g_assert_nonnull(motion);
+
+  /* finger down inside the selection, drag begins, finger moves */
+  kp_canvas_press(c, 45, 25, 1);
+  g_signal_emit_by_name(drag, "drag-begin", 45.0, 25.0);
+  kp_canvas_motion(c, 25, 15);
+  g_assert_true(kp_canvas_has_floating(c));
+
+  /* the claim cancels the click gesture: the drag must not end here */
+  g_signal_emit_by_name(press, "cancel", GTK_EVENT_SEQUENCE_DENIED);
+  g_assert_true(kp_canvas_get_tool(c)->dragging);
+
+  /* finger keeps going, then lifts: the selection followed all the way */
+  kp_canvas_motion(c, 15, 5);
+  g_signal_emit_by_name(motion, "motion", 15.0, 5.0);   /* where the finger is now */
+  g_signal_emit_by_name(drag, "drag-end", 15.0, 5.0);
+
+  KpRect sel = kp_canvas_get_selection(c);
+  g_assert_cmpint(sel.x, ==, 10);
+  g_assert_cmpint(sel.y, ==, 0);
+  g_assert_true(kp_canvas_has_floating(c));
+  g_assert_true(kp_color_equal(kp_image_get_color(kp_canvas_peek_floating(c), 5, 5), red));
+
+  KpImage *image = kp_document_image(doc);
+  g_assert_cmpint(kp_image_get_color(image, 45, 25).a, ==, 0);   /* the one hole */
+  g_assert_true(kp_color_equal(kp_image_get_color(image, 25, 15), blue));  /* not erased mid-drag */
+  g_assert_true(kp_color_equal(kp_image_get_color(image, 15, 5), blue));
+
+  g_object_unref(press);
+  g_object_unref(drag);
+  g_object_unref(motion);
+  gtk_window_destroy(GTK_WINDOW(win));
+  g_object_unref(app);
+}
+
+static void
+wait_for_size_change(GtkWidget *win, const char *before)
+{
+  for (int i = 0; i < 200; i++) {
+    GtkWidget *label = widget_named(win, "kp-export-size");
+    if (label && g_strcmp0(gtk_label_get_text(GTK_LABEL(label)), before) != 0)
+      return;
+    pump(10);
+  }
+  g_assert_not_reached();
+}
+
+static int
+palette_child_count(GtkWidget *flow)
+{
+  int n = 0;
+  for (GtkWidget *ch = gtk_widget_get_first_child(flow); ch; ch = gtk_widget_get_next_sibling(ch))
+    n++;
+  return n;
+}
+
+/* Save As is an export dialog: JPEG at two qualities gives two preview
+ * sizes, pngquant shows an editable palette whose edit keeps the size
+ * text (and the bytes' length) identical, and Save writes the previewed
+ * bytes to the chosen path. */
+static void
+test_export_dialog(void)
+{
+  if (!kp_export_format_available(KP_EXPORT_PNGQUANT) ||
+      !kp_export_format_available(KP_EXPORT_JPEG))
+    return;   /* the dialog hides what the system cannot encode */
+
+  g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL);
+
+  char *dir = g_build_filename(g_get_tmp_dir(), "kpaint-export-test", NULL);
+  g_mkdir_with_parents(dir, 0700);
+  char *doc_path = g_build_filename(dir, "image.png", NULL);
+
+  AdwApplication *app = adw_application_new("org.gmaleksand.kpaint.test.export", G_APPLICATION_NON_UNIQUE);
+  g_application_register(G_APPLICATION(app), NULL, NULL);
+
+  KpWindow *win = KP_WINDOW(kp_window_new(app));
+  gtk_window_set_default_size(GTK_WINDOW(win), 1100, 760);
+  gtk_window_present(GTK_WINDOW(win));
+  pump(200);
+
+  KpCanvas *c = kp_window_get_canvas(win);
+  KpDocument *doc = kp_window_get_document(win);
+  GtkWidget *w = GTK_WIDGET(win);
+
+  KpImage *img = kp_image_new(64, 48);
+  for (int y = 0; y < 48; y++)
+    for (int x = 0; x < 64; x++) {
+      guint32 h = (guint32) x * 374761393u + (guint32) y * 668265263u;
+      h = (h ^ (h >> 13)) * 1274126177u;
+      int noise = (int) ((h >> 24) & 63) - 32;
+      kp_image_set_color(img, x, y,
+                         kp_color_new((guint8) CLAMP(x * 4 + noise, 0, 255),
+                                      (guint8) CLAMP(y * 5 + noise, 0, 255),
+                                      (guint8) CLAMP((x + y) * 2 + noise, 0, 255), 255));
+    }
+  kp_document_set_image(doc, img);
+  kp_canvas_set_image(c, img);
+  kp_canvas_set_zoom(c, 1.0);
+  kp_document_set_path(doc, doc_path);   /* the dialog starts in this folder */
+  kp_document_set_modified(doc, TRUE);
+
+  g_action_activate(win_action(w, "save-as"), NULL);
+  pump(50);
+
+  GtkWidget *filename = widget_named(w, "kp-export-filename");
+  GtkWidget *dropdown = widget_named(w, "kp-export-format");
+  GtkWidget *quality = widget_named(w, "kp-export-quality");
+  GtkWidget *preview = widget_named(w, "kp-export-preview");
+  GtkWidget *size_label = widget_named(w, "kp-export-size");
+  GtkWidget *save = widget_named(w, "kp-export-save");
+  g_assert_nonnull(filename);
+  g_assert_nonnull(dropdown);
+  g_assert_nonnull(quality);
+  g_assert_nonnull(preview);
+  g_assert_nonnull(size_label);
+  g_assert_nonnull(save);
+  g_assert_cmpuint(gtk_drop_down_get_selected(GTK_DROP_DOWN(dropdown)), ==, 0); /* PNG */
+  g_assert_nonnull(gtk_picture_get_paintable(GTK_PICTURE(preview)));
+  g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(size_label)), !=, "");
+
+  /* JPEG: quality 10 previews smaller than quality 95 */
+  gtk_drop_down_set_selected(GTK_DROP_DOWN(dropdown), 1);
+  pump(20);
+  g_assert_cmpstr(gtk_editable_get_text(GTK_EDITABLE(filename)), ==, "image.jpg");
+  char *before = g_strdup(gtk_label_get_text(GTK_LABEL(size_label)));
+  wait_for_size_change(w, before);
+  g_free(before);
+  gtk_range_set_value(GTK_RANGE(quality), 10);
+  before = g_strdup(gtk_label_get_text(GTK_LABEL(size_label)));
+  wait_for_size_change(w, before);
+  g_free(before);
+  char *size_lo = g_strdup(gtk_label_get_text(GTK_LABEL(size_label)));
+  gtk_range_set_value(GTK_RANGE(quality), 95);
+  wait_for_size_change(w, size_lo);
+  g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(size_label)), !=, size_lo);
+  g_free(size_lo);
+
+  /* pngquant: a palette appears and it is editable at the same size */
+  gtk_drop_down_set_selected(GTK_DROP_DOWN(dropdown), 3);
+  pump(20);
+  GtkWidget *flow = widget_named(w, "kp-export-palette");
+  g_assert_nonnull(flow);
+  for (int i = 0; i < 300 && palette_child_count(flow) == 0; i++)
+    pump(10);
+  g_assert_cmpint(palette_child_count(flow), >, 0);
+  char *size_before = g_strdup(gtk_label_get_text(GTK_LABEL(size_label)));
+
+  GtkWidget *swatch = find_descendant(flow, GTK_TYPE_COLOR_DIALOG_BUTTON, NULL);
+  g_assert_nonnull(swatch);
+  GdkRGBA magenta = { 1.0, 0.0, 1.0, 1.0 };
+  gtk_color_dialog_button_set_rgba(GTK_COLOR_DIALOG_BUTTON(swatch), &magenta);
+  pump(50);
+  g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(size_label)), ==, size_before);
+  g_free(size_before);
+
+  /* Save writes the previewed bytes under the adjusted name */
+  gtk_editable_set_text(GTK_EDITABLE(filename), "exported");
+  g_signal_emit_by_name(save, "clicked");
+  pump(100);
+
+  char *saved_path = g_build_filename(dir, "exported.png", NULL);
+  g_assert_true(g_file_test(saved_path, G_FILE_TEST_IS_REGULAR));
+  g_assert_cmpstr(kp_document_path(doc), ==, saved_path);
+  g_assert_false(kp_document_is_modified(doc));
+
+  GBytes *saved = NULL;
+  gsize saved_len = 0;
+  char *contents = NULL;
+  g_assert_true(g_file_get_contents(saved_path, &contents, &saved_len, NULL));
+  saved = g_bytes_new(contents, saved_len);
+  GArray *colors = NULL;
+  g_assert_true(kp_export_palette_extract(saved, &colors));
+  g_assert_cmpuint(colors->len, >, 0);
+  g_array_unref(colors);
+  g_bytes_unref(saved);
+  g_free(contents);
+
+  g_unlink(saved_path);
+  g_free(saved_path);
+  g_free(doc_path);
+  g_rmdir(dir);
+  g_free(dir);
+
+  gtk_window_destroy(GTK_WINDOW(win));
+  g_object_unref(app);
+}
+
+/* Two KPaints can run side by side: the application is non-unique, so
+ * GIO never forwards a second launch to the first instance to be
+ * focused there, and opening files lands each in its own window
+ * instead of replacing the active window's document. */
+static void
+test_app_instances(void)
+{
+  g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL);
+
+  char *dir = g_build_filename(g_get_tmp_dir(), "kpaint-app-test", NULL);
+  g_mkdir_with_parents(dir, 0700);
+  char *path_a = g_build_filename(dir, "a.png", NULL);
+  char *path_b = g_build_filename(dir, "b.png", NULL);
+
+  const char *paths[2] = { path_a, path_b };
+  for (int i = 0; i < 2; i++) {
+    KpImage *img = kp_image_new(8, 8);
+    kp_image_clear(img, i == 0 ? kp_color_new(255, 0, 0, 255)
+                               : kp_color_new(0, 0, 255, 255));
+    GBytes *bytes = NULL;
+    GError *error = NULL;
+    g_assert_true(kp_export_encode(img, KP_EXPORT_PNG, 0, &bytes, &error));
+    gsize len = 0;
+    const void *data = g_bytes_get_data(bytes, &len);
+    g_assert_true(g_file_set_contents(paths[i], data, (gssize) len, &error));
+    g_bytes_unref(bytes);
+    kp_image_free(img);
+  }
+
+  AdwApplication *app = kp_app_new();
+  GApplicationFlags flags = 0;
+  g_object_get(app, "flags", &flags, NULL);
+  g_assert_true((flags & G_APPLICATION_NON_UNIQUE) != 0);
+  g_application_register(G_APPLICATION(app), NULL, NULL);
+
+  g_signal_emit_by_name(app, "activate");
+  pump(50);
+  g_signal_emit_by_name(app, "activate");
+  pump(50);
+  g_assert_cmpuint(g_list_length(gtk_application_get_windows(GTK_APPLICATION(app))), ==, 2);
+
+  GFile *files[2] = { g_file_new_for_path(path_a), g_file_new_for_path(path_b) };
+  g_application_open(G_APPLICATION(app), files, 2, NULL);
+  pump(50);
+  g_object_unref(files[0]);
+  g_object_unref(files[1]);
+
+  GList *windows = gtk_application_get_windows(GTK_APPLICATION(app));
+  g_assert_cmpuint(g_list_length(windows), ==, 4);
+  gboolean saw_a = FALSE, saw_b = FALSE;
+  for (GList *l = windows; l; l = l->next) {
+    const char *p = kp_document_path(kp_window_get_document(KP_WINDOW(l->data)));
+    if (g_strcmp0(p, path_a) == 0)
+      saw_a = TRUE;
+    if (g_strcmp0(p, path_b) == 0)
+      saw_b = TRUE;
+  }
+  g_assert_true(saw_a);
+  g_assert_true(saw_b);
+
+  GList *copy = g_list_copy(windows);
+  for (GList *l = copy; l; l = l->next)
+    gtk_window_destroy(GTK_WINDOW(l->data));
+  g_list_free(copy);
+
+  g_object_unref(app);
+  g_unlink(path_a);
+  g_unlink(path_b);
+  g_free(path_a);
+  g_free(path_b);
+  g_rmdir(dir);
+  g_free(dir);
+}
+
+/* At 400% the stipple border sits flush inside the selection's sides:
+ * the selection (10,10,20,20) spans device pixels 40..119, and each
+ * line is on its own side's outermost device row or column - left at
+ * 40, right at 119, top at 40, bottom at 119 - not through the edge
+ * pixels' centres (117, 41) and not one pixel outside (120, 39). */
+static void
+test_stipple_at_zoom(void)
+{
+  KpImage *img = kp_image_new(50, 40);
+  KpCanvas *c = make_canvas(img, "select");
+  kp_canvas_set_zoom(c, 4.0);
+  kp_canvas_set_selection(c, (KpRect){ 10, 10, 20, 20 });
+
+  cairo_surface_t *shot = kp_canvas_render(c, 200, 200);
+  cairo_surface_flush(shot);
+
+  int r, g, b;
+  argb_pixel(shot, 119, 62, &r, &g, &b);   /* right edge, middle */
+  g_assert_true((r == 0 && g == 0 && b == 255) || (r == 255 && g == 255 && b == 0));
+  argb_pixel(shot, 62, 119, &r, &g, &b);   /* bottom edge, middle */
+  g_assert_true((r == 0 && g == 0 && b == 255) || (r == 255 && g == 255 && b == 0));
+  argb_pixel(shot, 40, 62, &r, &g, &b);    /* left edge, middle */
+  g_assert_true((r == 0 && g == 0 && b == 255) || (r == 255 && g == 255 && b == 0));
+  argb_pixel(shot, 62, 40, &r, &g, &b);    /* top edge, middle */
+  g_assert_true((r == 0 && g == 0 && b == 255) || (r == 255 && g == 255 && b == 0));
+
+  /* one device pixel in from the right line, and one outside it:
+   * neither carries the ants */
+  argb_pixel(shot, 118, 62, &r, &g, &b);
+  g_assert_false((r == 0 && g == 0 && b == 255) || (r == 255 && g == 255 && b == 0));
+  argb_pixel(shot, 120, 62, &r, &g, &b);
+  g_assert_false((r == 0 && g == 0 && b == 255) || (r == 255 && g == 255 && b == 0));
+  argb_pixel(shot, 39, 62, &r, &g, &b);
+  g_assert_false((r == 0 && g == 0 && b == 255) || (r == 255 && g == 255 && b == 0));
+
+  cairo_surface_destroy(shot);
+  g_object_unref(c);
+  kp_image_free(img);
+}
+
+/* Canvas edge handles: dragging the right handle grows the canvas
+ * anchored left, dragging the left handle grows it anchored right
+ * (the picture shifts), Escape cancels, and each landed resize is one
+ * undo step. Handles are kp_selection_handles' squares for the
+ * full-image rect: at 100% on a 100x80 image the right-middle square
+ * is (91,35,9,9) and the left-middle is (0,35,9,9). */
+static void
+test_canvas_resize_handles(void)
+{
+  g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL);
+
+  AdwApplication *app = adw_application_new("org.gmaleksand.kpaint.test.canvashandles", G_APPLICATION_NON_UNIQUE);
+  g_application_register(G_APPLICATION(app), NULL, NULL);
+
+  KpWindow *win = KP_WINDOW(kp_window_new(app));
+  gtk_window_set_default_size(GTK_WINDOW(win), 1100, 760);
+  gtk_window_present(GTK_WINDOW(win));
+  pump(200);
+
+  KpCanvas *c = kp_window_get_canvas(win);
+  KpDocument *doc = kp_window_get_document(win);
+  GtkWidget *w = GTK_WIDGET(win);
+
+  KpImage *img = kp_image_new(100, 80);
+  kp_image_set_color(img, 0, 0, kp_color_new(255, 0, 0, 255));
+  kp_image_set_color(img, 99, 79, kp_color_new(0, 0, 255, 255));
+  kp_document_set_image(doc, img);
+  kp_canvas_set_image(c, img);
+  kp_canvas_set_zoom(c, 1.0);
+  kp_canvas_set_tool(c, kp_tool_find("pen"));
+
+  /* right edge out by 20: anchored left, new area transparent */
+  kp_canvas_press(c, 95, 39, 1);
+  kp_canvas_motion(c, 115, 39);
+  kp_canvas_release(c, 115, 39);
+  g_assert_cmpint(kp_document_width(doc), ==, 120);
+  g_assert_cmpint(kp_document_height(doc), ==, 80);
+  img = kp_document_image(doc);
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 0, 0), kp_color_new(255, 0, 0, 255)));
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 99, 79), kp_color_new(0, 0, 255, 255)));
+  g_assert_cmpuint(kp_image_get_color(img, 110, 40).a, ==, 0);
+
+  g_action_activate(win_action(w, "undo"), NULL);
+  g_assert_cmpint(kp_document_width(doc), ==, 100);
+
+  /* left edge out by 20: anchored right, the picture shifts right */
+  kp_canvas_press(c, 4, 39, 1);
+  kp_canvas_motion(c, -16, 39);
+  kp_canvas_release(c, -16, 39);
+  g_assert_cmpint(kp_document_width(doc), ==, 120);
+  img = kp_document_image(doc);
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 20, 0), kp_color_new(255, 0, 0, 255)));
+  g_assert_true(kp_color_equal(kp_image_get_color(img, 119, 79), kp_color_new(0, 0, 255, 255)));
+  g_assert_cmpuint(kp_image_get_color(img, 0, 0).a, ==, 0);
+
+  g_action_activate(win_action(w, "undo"), NULL);
+  g_assert_cmpint(kp_document_width(doc), ==, 100);
+
+  /* Escape mid-drag cancels: nothing is committed on release */
+  kp_canvas_press(c, 95, 39, 1);
+  kp_canvas_motion(c, 130, 39);
+  g_assert_true(kp_canvas_key(c, GDK_KEY_Escape, NULL));
+  kp_canvas_release(c, 130, 39);
+  g_assert_cmpint(kp_document_width(doc), ==, 100);
+
+  gtk_window_destroy(GTK_WINDOW(win));
+  g_object_unref(app);
+}
+
 static int context_menu_count;
 
 static void
@@ -2015,11 +2440,20 @@ test_selection_context_menu(void)
   g_assert_true(kp_color_equal(kp_image_get_color(img, 25, 40), kp_color_new(0, 0, 255, 255)));
   g_assert_true(kp_color_equal(kp_image_get_color(img, 75, 40), kp_color_new(255, 0, 0, 255)));
 
-  /* right press outside the selection: no menu, a new band starts */
-  kp_canvas_press(c, 5, 5, 3);
+  /* right press outside the selection: no menu, a new band starts.
+   * (5,5) sits on the canvas NW resize handle, so the press is pending
+   * there until release replays it to the tool as a tap; use a point
+   * off the handles to see the band start immediately. */
+  kp_canvas_press(c, 10, 70, 3);
   g_assert_cmpint(context_menu_count, ==, 1);
   g_assert_true(kp_canvas_get_tool(c)->dragging);
+  kp_canvas_release(c, 10, 70);
+
+  kp_canvas_press(c, 5, 5, 3);
+  g_assert_cmpint(context_menu_count, ==, 1);
+  g_assert_false(kp_canvas_get_tool(c)->dragging);
   kp_canvas_release(c, 5, 5);
+  g_assert_false(kp_canvas_get_tool(c)->dragging);
 
   gtk_window_destroy(GTK_WINDOW(win));
   g_object_unref(app);
@@ -3153,8 +3587,11 @@ test_select_escape_and_arrows(void)
   /* Escape with nothing selected is not the select tool's to answer. */
   g_assert_false(kp_canvas_key(c, GDK_KEY_Escape, NULL));
 
-  /* Escape in the middle of a drag leaves the drag alone. */
-  kp_canvas_press(c, 5, 5, 1);
+  /* Escape in the middle of a drag leaves the drag alone. (The band
+   * starts at (15,5): (5,5) is on the canvas NW resize handle now, and
+   * Escape during a resize drag abandons it instead - see
+   * /ui/canvas-resize-handles.) */
+  kp_canvas_press(c, 15, 5, 1);
   kp_canvas_motion(c, 25, 25);
   g_assert_false(kp_canvas_key(c, GDK_KEY_Escape, NULL));
   kp_canvas_release(c, 25, 25);
@@ -3308,6 +3745,11 @@ main(int argc, char **argv)
   g_test_add_func("/ui/rotate/menu-click", test_rotate_menu_click);
   g_test_add_func("/ui/rotate/dialog", test_rotate_dialog);
   g_test_add_func("/ui/touch-wiring", test_touch_wiring);
+  g_test_add_func("/ui/touch/select-drag", test_touch_select_drag);
+  g_test_add_func("/ui/export-dialog", test_export_dialog);
+  g_test_add_func("/ui/app-instances", test_app_instances);
+  g_test_add_func("/ui/select/stipple-zoom", test_stipple_at_zoom);
+  g_test_add_func("/ui/canvas-resize-handles", test_canvas_resize_handles);
   g_test_add_func("/ui/select/context-menu", test_selection_context_menu);
   g_test_add_func("/ui/resize-dialog", test_resize_dialog);
   g_test_add_func("/ui/shift-constraints", test_shift_constraints);

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "kp-document.h"
 #include "kp-color.h"
+#include "kp-export.h"
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <string.h>
 
@@ -217,6 +218,26 @@ kp_document_load(const char *path, GError **error)
 gboolean
 kp_document_save(KpDocument *doc, const char *path, GError **error)
 {
+  /* PNG/JPEG/WebP go through the export encoder at its default quality
+   * (the window passes the user's choice when it saves directly);
+   * everything else keeps the plain pixbuf-by-extension path. */
+  KpExportFormat format;
+  if (kp_export_format_for_path(path, &format) && format != KP_EXPORT_PNGQUANT &&
+      kp_export_format_available(format)) {
+    GBytes *bytes = NULL;
+    if (!kp_export_encode(doc->image, format, 90, &bytes, error))
+      return FALSE;
+    gsize len = 0;
+    const void *data = g_bytes_get_data(bytes, &len);
+    gboolean ok = g_file_set_contents(path, data, (gssize) len, error);
+    g_bytes_unref(bytes);
+    if (ok) {
+      kp_document_set_path(doc, path);
+      kp_document_set_modified(doc, FALSE);
+    }
+    return ok;
+  }
+
   GdkPixbuf *pb = kp_document_pixbuf_from_region(doc->image,
                                                  (KpRect){ 0, 0, kp_image_width(doc->image),
                                                            kp_image_height(doc->image) });

@@ -14,6 +14,8 @@
 #include "kp-tool.h"
 #include "kp-document.h"
 #include "kp-effects.h"
+#include "kp-export.h"
+#include <gdk-pixbuf/gdk-pixbuf.h>
 
 /* ------------------------------------------------------------------ color */
 
@@ -1135,6 +1137,191 @@ test_rotated_angle(void)
   kp_image_free(ccw);
 }
 
+static KpImage *
+export_gradient(void)
+{
+  /* a smooth term (what JPEG/WebP quality visibly trades against) plus
+   * deterministic noise (what makes lossless PNG and pngquant differ
+   * at all - a pure gradient losslessly crushes to a few hundred bytes,
+   * smaller than any palette PNG can ever be) */
+  KpImage *img = kp_image_new(64, 48);
+  for (int y = 0; y < 48; y++)
+    for (int x = 0; x < 64; x++) {
+      guint32 h = (guint32) x * 374761393u + (guint32) y * 668265263u;
+      h = (h ^ (h >> 13)) * 1274126177u;
+      int noise = (int) ((h >> 24) & 63) - 32;
+      kp_image_set_color(img, x, y,
+                         kp_color_new((guint8) CLAMP(x * 4 + noise, 0, 255),
+                                      (guint8) CLAMP(y * 5 + noise, 0, 255),
+                                      (guint8) CLAMP((x + y) * 2 + noise, 0, 255), 255));
+    }
+  return img;
+}
+
+static GdkPixbuf *
+pixbuf_from_bytes(GBytes *bytes)
+{
+  GInputStream *stream = g_memory_input_stream_new_from_bytes(bytes);
+  GdkPixbuf *pb = gdk_pixbuf_new_from_stream(stream, NULL, NULL);
+  g_object_unref(stream);
+  return pb;
+}
+
+/* Lossless PNG round-trips exactly; JPEG/WebP sizes follow the quality
+ * slider; pngquant output is smaller than the lossless PNG. */
+static void
+test_export_formats(void)
+{
+  KpImage *img = export_gradient();
+  GError *error = NULL;
+
+  GBytes *png = NULL;
+  g_assert_true(kp_export_encode(img, KP_EXPORT_PNG, 0, &png, &error));
+  g_assert_nonnull(png);
+  KpImage *roundtrip = kp_document_image_from_pixbuf(pixbuf_from_bytes(png));
+  g_assert_nonnull(roundtrip);
+  g_assert_true(kp_color_equal(kp_image_get_color(roundtrip, 10, 10),
+                               kp_image_get_color(img, 10, 10)));
+  kp_image_free(roundtrip);
+
+  /* a lossless PNG has no palette to extract */
+  GArray *colors = NULL;
+  g_assert_false(kp_export_palette_extract(png, &colors));
+  g_assert_null(colors);
+
+  if (kp_export_format_available(KP_EXPORT_JPEG)) {
+    GBytes *lo = NULL, *hi = NULL;
+    g_assert_true(kp_export_encode(img, KP_EXPORT_JPEG, 10, &lo, &error));
+    g_assert_true(kp_export_encode(img, KP_EXPORT_JPEG, 95, &hi, &error));
+    g_assert_cmpuint(g_bytes_get_size(hi), >, g_bytes_get_size(lo));
+    g_bytes_unref(lo);
+    g_bytes_unref(hi);
+  }
+
+  if (kp_export_format_available(KP_EXPORT_WEBP)) {
+    GBytes *lo = NULL, *hi = NULL;
+    g_assert_true(kp_export_encode(img, KP_EXPORT_WEBP, 10, &lo, &error));
+    g_assert_true(kp_export_encode(img, KP_EXPORT_WEBP, 95, &hi, &error));
+    g_assert_cmpuint(g_bytes_get_size(hi), >, g_bytes_get_size(lo));
+    g_bytes_unref(lo);
+    g_bytes_unref(hi);
+  }
+
+  if (kp_export_format_available(KP_EXPORT_PNGQUANT)) {
+    GBytes *quant = NULL;
+    g_assert_true(kp_export_encode(img, KP_EXPORT_PNGQUANT, 80, &quant, &error));
+    g_assert_cmpuint(g_bytes_get_size(quant), <, g_bytes_get_size(png));
+    g_bytes_unref(quant);
+  }
+
+  g_bytes_unref(png);
+  kp_image_free(img);
+}
+
+/* Palette editing patches PLTE in place: same size, same indices, new
+ * colour where that palette entry was used. */
+static void
+test_export_palette(void)
+{
+  if (!kp_export_format_available(KP_EXPORT_PNGQUANT))
+    return;   /* nothing to test without the binary; the UI hides it too */
+
+  KpImage *img = export_gradient();
+  GError *error = NULL;
+  GBytes *quant = NULL;
+  g_assert_true(kp_export_encode(img, KP_EXPORT_PNGQUANT, 80, &quant, &error));
+
+  GArray *colors = NULL;
+  g_assert_true(kp_export_palette_extract(quant, &colors));
+  g_assert_cmpuint(colors->len, >, 0);
+  g_assert_cmpuint(colors->len, <=, 256);
+
+  /* find a palette entry some pixel actually uses */
+  GdkPixbuf *before = pixbuf_from_bytes(quant);
+  g_assert_nonnull(before);
+  int used_index = -1, used_x = 0, used_y = 0;
+  for (int y = 0; y < gdk_pixbuf_get_height(before) && used_index < 0; y++)
+    for (int x = 0; x < gdk_pixbuf_get_width(before) && used_index < 0; x++) {
+      guint8 *p = gdk_pixbuf_get_pixels(before) + y * gdk_pixbuf_get_rowstride(before) +
+                  x * gdk_pixbuf_get_n_channels(before);
+      for (guint i = 0; i < colors->len; i++) {
+        KpColor c = g_array_index(colors, KpColor, i);
+        if (p[0] == c.r && p[1] == c.g && p[2] == c.b) {
+          used_index = (int) i; used_x = x; used_y = y;
+          break;
+        }
+      }
+    }
+  g_assert_cmpint(used_index, >=, 0);
+
+  g_array_index(colors, KpColor, used_index) = kp_color_new(255, 0, 255, 255);
+  GBytes *patched = NULL;
+  g_assert_true(kp_export_palette_patch(quant, colors, &patched));
+  g_assert_cmpuint(g_bytes_get_size(patched), ==, g_bytes_get_size(quant));
+
+  GdkPixbuf *after = pixbuf_from_bytes(patched);
+  g_assert_nonnull(after);
+  guint8 *p = gdk_pixbuf_get_pixels(after) + used_y * gdk_pixbuf_get_rowstride(after) +
+              used_x * gdk_pixbuf_get_n_channels(after);
+  g_assert_cmpuint(p[0], ==, 255);
+  g_assert_cmpuint(p[1], ==, 0);
+  g_assert_cmpuint(p[2], ==, 255);
+
+  /* wrong-length palettes are refused, not truncated into a corrupt PNG */
+  GBytes *bad = NULL;
+  g_array_set_size(colors, colors->len - 1);
+  g_assert_false(kp_export_palette_patch(quant, colors, &bad));
+  g_assert_null(bad);
+
+  g_array_unref(colors);
+  g_object_unref(before);
+  g_object_unref(after);
+  g_bytes_unref(quant);
+  g_bytes_unref(patched);
+  kp_image_free(img);
+}
+
+/* kp_image_resized_at: the anchored grow/crop behind the canvas edge
+ * handles - pixels land at their offset, clipped to the new bounds. */
+static void
+test_resized_at(void)
+{
+  KpImage *img = kp_image_new(4, 3);
+  for (int y = 0; y < 3; y++)
+    for (int x = 0; x < 4; x++)
+      kp_image_set_color(img, x, y, kp_color_new((guint8) (x * 50 + 10),
+                                                  (guint8) (y * 70 + 20), 0, 255));
+
+  /* grow left and top: the picture shifts right and down intact */
+  KpImage *grown = kp_image_resized_at(img, 6, 5, 2, 2);
+  g_assert_cmpint(kp_image_width(grown), ==, 6);
+  g_assert_cmpint(kp_image_height(grown), ==, 5);
+  g_assert_true(kp_color_equal(kp_image_get_color(grown, 2, 2),
+                               kp_image_get_color(img, 0, 0)));
+  g_assert_true(kp_color_equal(kp_image_get_color(grown, 5, 4),
+                               kp_image_get_color(img, 3, 2)));
+  g_assert_cmpuint(kp_image_get_color(grown, 0, 0).a, ==, 0);
+  g_assert_cmpuint(kp_image_get_color(grown, 1, 4).a, ==, 0);
+
+  /* negative offsets crop the left and top away */
+  KpImage *cropped = kp_image_resized_at(img, 2, 2, -2, -1);
+  g_assert_true(kp_color_equal(kp_image_get_color(cropped, 0, 0),
+                               kp_image_get_color(img, 2, 1)));
+  g_assert_true(kp_color_equal(kp_image_get_color(cropped, 1, 1),
+                               kp_image_get_color(img, 3, 2)));
+
+  /* positive offsets into a smaller canvas crop the right and bottom */
+  KpImage *shifted = kp_image_resized_at(img, 2, 2, 1, 1);
+  g_assert_cmpuint(kp_image_get_color(shifted, 0, 0).a, ==, 0);
+  g_assert_true(kp_color_equal(kp_image_get_color(shifted, 1, 1),
+                               kp_image_get_color(img, 0, 0)));
+
+  kp_image_free(img);
+  kp_image_free(grown);
+  kp_image_free(cropped);
+  kp_image_free(shifted);
+}
+
 static void
 test_autocrop(void)
 {
@@ -1389,6 +1576,9 @@ main(int argc, char **argv)
   g_test_add_func("/image/curve", test_draw_curve);
   g_test_add_func("/image/skew", test_skewed);
   g_test_add_func("/image/rotate-angle", test_rotated_angle);
+  g_test_add_func("/export/formats", test_export_formats);
+  g_test_add_func("/export/palette", test_export_palette);
+  g_test_add_func("/image/resized-at", test_resized_at);
   g_test_add_func("/image/blit-modes", test_blit_modes);
   g_test_add_func("/image/extended", test_extended);
   g_test_add_func("/text/editing", test_text_editing);

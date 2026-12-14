@@ -12,15 +12,16 @@ kpcore = static_library(
     'core/kp-text.c',
     'core/kp-tools.c',
     'core/kp-document.c',
+    'core/kp-export.c',
   ),
-  dependencies: [glib_dep, gobject_dep, cairo_dep, pango_dep, pixbuf_dep, m_dep],
+  dependencies: [glib_dep, gio_dep, gobject_dep, cairo_dep, pango_dep, pixbuf_dep, m_dep],
   include_directories: include_directories('core'),
 )
 
 kpcore_dep = declare_dependency(
   link_with: kpcore,
   include_directories: include_directories('core'),
-  dependencies: [glib_dep, gobject_dep, cairo_dep, pango_dep, pixbuf_dep, m_dep],
+  dependencies: [glib_dep, gio_dep, gobject_dep, cairo_dep, pango_dep, pixbuf_dep, m_dep],
 )
 
 # The widget layer is a library too, so the tests can drive the same input path
